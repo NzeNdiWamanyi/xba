@@ -1,0 +1,12 @@
+# Rust
+/target
+
+# Node
+node_modules/
+dist/
+
+# Editor and OS junk
+.idea/
+.vscode/
+*.swp
+.DS_Store
