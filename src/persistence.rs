@@ -165,6 +165,20 @@ impl Db {
             .expect("persistence mutex poisoned")
             .query_row("PRAGMA user_version", [], |row| row.get(0))
     }
+
+    /// Run `f` with the underlying connection: escape hatch for arbitrary SQL
+    /// (e.g. auth-store statements and assertions in tests) that has no
+    /// dedicated method. Deliberately not part of the public API surface;
+    /// never call another `Db` method from inside `f` — the mutex is already
+    /// held and is not re-entrant.
+    #[doc(hidden)]
+    pub fn with_connection<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let conn = self.0.lock().expect("persistence mutex poisoned");
+        f(&conn)
+    }
 }
 
 fn enable_foreign_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {

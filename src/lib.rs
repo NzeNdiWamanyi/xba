@@ -17,6 +17,10 @@ pub mod persistence;
 /// PostgREST (issue #5).
 pub mod supabase;
 
+/// Authentication store: token primitives, Telegram user upsert and SQLite
+/// session lifecycle (issue #5).
+pub mod auth;
+
 /// Browser session lifecycle and control via CDP (PRD section 5, 6).
 pub mod browser;
 
