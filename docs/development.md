@@ -21,8 +21,22 @@ cargo fmt --check --all    # formatting check (rustfmt)
 cargo build --release      # release build
 cargo clippy -- -D warnings  # lints; note the `--` separator (required by
                            # current clippy versions)
-cargo run                  # run the placeholder binary (prints XBA 0.1.0)
+XBA_SECRET_KEY=dev-only-secret cargo run   # run the Axum server (defaults
+                                           # to http://127.0.0.1:8080, serves
+                                           # frontend/dist at /)
 ```
+
+### Server environment variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `XBA_HOST` | `127.0.0.1` | Bind address |
+| `XBA_PORT` | `8080` | Bind port |
+| `XBA_DB_PATH` | `./data/xba.db` | SQLite database path (unused until the persistence milestone) |
+| `XBA_SECRET_KEY` | — | **Required**; the server fails fast when unset or empty |
+| `XBA_STATIC_DIR` | `./frontend/dist` | Directory of the built frontend served at `/` |
+| `XBA_MAX_BODY_BYTES` | `1048576` | Request body size limit |
+| `XBA_MAX_BROWSER_SESSIONS` | `4` | Concurrent browser session cap (unused until the sessions milestone) |
 
 ## Frontend (`frontend/`)
 

@@ -145,6 +145,41 @@ async fn health() -> Json<HealthStatus> {
     })
 }
 
+/// Bind `host:port` and serve the router until shutdown (Ctrl-C or SIGTERM).
+/// The startup log line never includes the secret key (PRD section 12).
+pub async fn run(config: Config) -> std::io::Result<()> {
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(
+        addr = %addr,
+        db_path = %config.db_path.display(),
+        static_dir = %config.static_dir.display(),
+        max_browser_sessions = config.max_browser_sessions,
+        "server listening"
+    );
+    let router = build_router(&config);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    let sigterm = {
+        let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        async move {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let sigterm = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
