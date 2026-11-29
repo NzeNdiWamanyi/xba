@@ -66,9 +66,11 @@ pub fn config_from_pairs<'a>(
     let lookup: HashMap<&str, Option<&str>> = vars.into_iter().collect();
     let get = |name: &str| lookup.get(name).copied().flatten();
 
-    let host = get("XBA_HOST")
-        .map(str::to_owned)
-        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let host = match get("XBA_HOST") {
+        None => "127.0.0.1".to_owned(),
+        Some("") => return Err("XBA_HOST: value must not be empty".to_owned()),
+        Some(value) => value.to_owned(),
+    };
     let port = optional_parse("XBA_PORT", get("XBA_PORT"), 8080)?;
     let db_path = get("XBA_DB_PATH")
         .map(PathBuf::from)
@@ -335,6 +337,12 @@ mod tests {
     fn empty_port_fails() {
         let err = config(&[("XBA_SECRET_KEY", Some("s")), ("XBA_PORT", Some(""))]).unwrap_err();
         assert!(err.contains("XBA_PORT"), "error: {err}");
+    }
+
+    #[test]
+    fn empty_host_fails() {
+        let err = config(&[("XBA_HOST", Some("")), ("XBA_SECRET_KEY", Some("s"))]).unwrap_err();
+        assert!(err.contains("XBA_HOST"), "error: {err}");
     }
 
     #[test]
