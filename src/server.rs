@@ -161,9 +161,27 @@ async fn health() -> Json<HealthStatus> {
     })
 }
 
+/// Open and migrate the database at `config.db_path`; failures abort startup
+/// with a clear I/O error (fail fast, PRD section 14).
+fn init_db(config: &Config) -> std::io::Result<(crate::persistence::Db, i64)> {
+    let db = crate::persistence::Db::open(&config.db_path).map_err(|err| {
+        std::io::Error::other(format!("open database {}: {err}", config.db_path.display()))
+    })?;
+    let schema_version = db
+        .migrate()
+        .map_err(|err| std::io::Error::other(format!("migrate database: {err}")))?;
+    Ok((db, schema_version))
+}
+
 /// Bind `host:port` and serve the router until shutdown (Ctrl-C or SIGTERM).
 /// The startup log line never includes the secret key (PRD section 12).
 pub async fn run(config: Config) -> std::io::Result<()> {
+    let (_db, schema_version) = init_db(&config)?;
+    tracing::info!(
+        db_path = %config.db_path.display(),
+        schema_version,
+        "database ready"
+    );
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(
@@ -266,6 +284,46 @@ mod tests {
                 .unwrap();
             assert_eq!(bytes.as_ref(), b"<html>xba-test</html>", "uri: {uri}");
         }
+    }
+
+    fn temp_db_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xba-server-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn init_db_creates_and_migrates_database() {
+        let dir = temp_db_dir("init");
+        let mut cfg = test_config(std::path::Path::new("/nonexistent"));
+        cfg.db_path = dir.join("xba.db");
+        let (db, schema_version) = super::init_db(&cfg).unwrap();
+        assert_eq!(schema_version, 1);
+        assert_eq!(db.schema_version().unwrap(), 1);
+        let reopened = crate::persistence::Db::open(&cfg.db_path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 1);
+    }
+
+    #[test]
+    fn init_db_fails_fast_on_unusable_path() {
+        let dir = temp_db_dir("badpath");
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let mut cfg = test_config(std::path::Path::new("/nonexistent"));
+        cfg.db_path = file.join("xba.db");
+        let err = super::init_db(&cfg).unwrap_err();
+        assert!(
+            err.to_string().contains(&cfg.db_path.display().to_string()),
+            "error names the path: {err}"
+        );
     }
 
     fn config(vars: &[(&str, Option<&str>)]) -> Result<super::Config, String> {

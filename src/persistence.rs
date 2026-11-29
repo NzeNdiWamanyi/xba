@@ -1,3 +1,350 @@
-//! SQLite persistence: schema migrations for users, browser_sessions, tasks,
-//! task_events, providers, models. Placeholder — implemented in Phase 3
-//! (PRD section 10).
+//! SQLite persistence — schema migrations for the six PRD section 10 tables
+//! (users, browser_sessions, tasks, task_events, providers, models).
+//! Credentials are referenced, never stored raw (PRD section 12).
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::ffi::{Error as FfiError, SQLITE_CANTOPEN};
+use rusqlite::Error as SqliteError;
+
+/// Ordered schema migrations; `MIGRATIONS[n]` upgrades schema version n to
+/// n+1. The applied count is tracked by `PRAGMA user_version` (stored in the
+/// DB header — no tracking table).
+const MIGRATIONS: &[&str] = &[
+    // 001: initial schema (PRD section 10). Credential fields hold opaque
+    // references into secure storage, never raw secrets.
+    "CREATE TABLE users (
+        id            INTEGER PRIMARY KEY,
+        email         TEXT NOT NULL UNIQUE,
+        password_hash TEXT,
+        created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE TABLE browser_sessions (
+        id                        INTEGER PRIMARY KEY,
+        user_id                   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status                    TEXT NOT NULL,
+        profile_storage_reference TEXT,
+        display_name              TEXT NOT NULL,
+        created_at                TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at                TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE TABLE tasks (
+        id                 INTEGER PRIMARY KEY,
+        user_id            INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        browser_session_id INTEGER REFERENCES browser_sessions(id) ON DELETE SET NULL,
+        instruction        TEXT NOT NULL,
+        status             TEXT NOT NULL,
+        plan               TEXT CHECK (plan IS NULL OR length(plan) <= 65536),
+        result             TEXT CHECK (result IS NULL OR length(result) <= 65536),
+        error              TEXT,
+        created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE TABLE task_events (
+        id         INTEGER PRIMARY KEY,
+        task_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        event_type TEXT NOT NULL,
+        summary    TEXT NOT NULL CHECK (length(summary) <= 1024),
+        timestamp  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE TABLE providers (
+        id                   INTEGER PRIMARY KEY,
+        user_id              INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider_type        TEXT NOT NULL,
+        display_name         TEXT NOT NULL,
+        endpoint             TEXT,
+        credential_reference TEXT,
+        created_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE TABLE models (
+        id               INTEGER PRIMARY KEY,
+        provider_id      INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+        model_identifier TEXT NOT NULL,
+        capabilities     TEXT NOT NULL DEFAULT '{}',
+        enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        UNIQUE (provider_id, model_identifier)
+    );",
+];
+
+/// Handle to the SQLite database: one mutex-guarded connection (rusqlite
+/// `Connection` is not `Sync`; a single connection fits SQLite's
+/// single-writer model without a pool dependency).
+///
+/// `Debug` shows only the connection handle, never database contents.
+#[derive(Debug)]
+pub struct Db(Mutex<rusqlite::Connection>);
+
+impl Db {
+    /// Open (creating the file and any missing parent directories) with
+    /// `PRAGMA foreign_keys = ON`.
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    SqliteError::SqliteFailure(
+                        FfiError::new(SQLITE_CANTOPEN),
+                        Some(format!(
+                            "cannot create directory {}: {err}",
+                            parent.display()
+                        )),
+                    )
+                })?;
+            }
+        }
+        let conn = rusqlite::Connection::open(path)?;
+        enable_foreign_keys(&conn)?;
+        Ok(Db(Mutex::new(conn)))
+    }
+
+    /// Open an in-memory database with the same pragmas.
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        enable_foreign_keys(&conn)?;
+        Ok(Db(Mutex::new(conn)))
+    }
+
+    /// Apply every migration after the current `PRAGMA user_version`; each
+    /// migration runs in its own transaction with the version bump inside
+    /// it, so an interrupted run leaves either the old or the new version,
+    /// never partial DDL. Re-running when everything is applied is a no-op.
+    /// Returns the resulting schema version.
+    pub fn migrate(&self) -> rusqlite::Result<i64> {
+        let mut conn = self.0.lock().expect("persistence mutex poisoned");
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        for (index, sql) in MIGRATIONS
+            .iter()
+            .enumerate()
+            .skip(current.max(0).min(MIGRATIONS.len() as i64) as usize)
+        {
+            let version = (index + 1) as i64;
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()?;
+        }
+        Ok(MIGRATIONS.len() as i64)
+    }
+
+    /// Current schema version (`PRAGMA user_version`).
+    pub fn schema_version(&self) -> rusqlite::Result<i64> {
+        self.0
+            .lock()
+            .expect("persistence mutex poisoned")
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+    }
+}
+
+fn enable_foreign_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Db;
+    use std::path::PathBuf;
+
+    /// Temp directory for test databases, following the repo idiom in
+    /// `src/server.rs` tests (process id + subsecond nanos).
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xba-persist-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// User-table names in schema order (system tables excluded).
+    fn table_names(db: &Db) -> Vec<String> {
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name",
+            )
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// Column names of `table`, in declared order.
+    fn column_names(db: &Db, table: &str) -> Vec<String> {
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_db_migrates_to_full_schema() {
+        let dir = temp_dir("fresh");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(
+            table_names(&db),
+            [
+                "browser_sessions",
+                "models",
+                "providers",
+                "task_events",
+                "tasks",
+                "users"
+            ]
+        );
+    }
+
+    #[test]
+    fn schema_columns_match_prd_section_10() {
+        let dir = temp_dir("columns");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        db.migrate().unwrap();
+        let expected: &[(&str, &[&str])] = &[
+            ("users", &["id", "email", "password_hash", "created_at"]),
+            (
+                "browser_sessions",
+                &[
+                    "id",
+                    "user_id",
+                    "status",
+                    "profile_storage_reference",
+                    "display_name",
+                    "created_at",
+                    "updated_at",
+                ],
+            ),
+            (
+                "tasks",
+                &[
+                    "id",
+                    "user_id",
+                    "browser_session_id",
+                    "instruction",
+                    "status",
+                    "plan",
+                    "result",
+                    "error",
+                    "created_at",
+                    "updated_at",
+                ],
+            ),
+            (
+                "task_events",
+                &["id", "task_id", "event_type", "summary", "timestamp"],
+            ),
+            (
+                "providers",
+                &[
+                    "id",
+                    "user_id",
+                    "provider_type",
+                    "display_name",
+                    "endpoint",
+                    "credential_reference",
+                    "created_at",
+                ],
+            ),
+            (
+                "models",
+                &[
+                    "id",
+                    "provider_id",
+                    "model_identifier",
+                    "capabilities",
+                    "enabled",
+                ],
+            ),
+        ];
+        for (table, columns) in expected {
+            let names = column_names(&db, table);
+            let expected_names: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+            assert_eq!(names, expected_names, "table {table}");
+        }
+    }
+
+    #[test]
+    fn migrate_is_idempotent() {
+        let dir = temp_dir("idempotent");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(
+            table_names(&db),
+            [
+                "browser_sessions",
+                "models",
+                "providers",
+                "task_events",
+                "tasks",
+                "users"
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_file_upgrades_to_full_schema() {
+        let dir = temp_dir("empty");
+        let path = dir.join("xba.db");
+        std::fs::write(&path, b"").unwrap();
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.migrate().unwrap(), 1);
+        assert!(table_names(&db).iter().any(|name| name == "users"));
+    }
+
+    #[test]
+    fn foreign_keys_enforced() {
+        let dir = temp_dir("fkeys");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        db.migrate().unwrap();
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (user_id, instruction, status) VALUES (1, 'do thing', 'new')",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO tasks (user_id, instruction, status) VALUES (999, 'orphan', 'new')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO models (provider_id, model_identifier) VALUES (999, 'orphan-model')",
+                [],
+            )
+            .is_err());
+        conn.execute("DELETE FROM users WHERE id = 1", []).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn open_creates_missing_parent_directories() {
+        let dir = temp_dir("parents");
+        let db = Db::open(&dir.join("nested/data/xba.db")).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 0);
+    }
+
+    #[test]
+    fn in_memory_db_migrates() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.migrate().unwrap(), 1);
+    }
+}
