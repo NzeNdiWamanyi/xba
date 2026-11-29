@@ -70,6 +70,9 @@ const MIGRATIONS: &[&str] = &[
 /// Handle to the SQLite database: one mutex-guarded connection (rusqlite
 /// `Connection` is not `Sync`; a single connection fits SQLite's
 /// single-writer model without a pool dependency).
+///
+/// `Debug` shows only the connection handle, never database contents.
+#[derive(Debug)]
 pub struct Db(Mutex<rusqlite::Connection>);
 
 impl Db {
