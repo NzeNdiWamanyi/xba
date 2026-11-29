@@ -1,2 +1,357 @@
-//! HTTP server (Axum): configuration, routing, authentication surface,
-//! health check. Placeholder — implemented in Phase 2 (PRD sections 4, 5, 11).
+//! HTTP server (Axum): environment-based configuration, routing, health
+//! check and static frontend serving (PRD sections 4, 5, 11, 14).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use axum::extract::DefaultBodyLimit;
+use axum::routing::get;
+use axum::{Json, Router};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
+use tracing::Level;
+
+/// Server configuration, read from `XBA_*` environment variables (PRD
+/// section 14). No config files; missing optional variables take defaults,
+/// `XBA_SECRET_KEY` is required and must be non-empty.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Config {
+    /// `XBA_HOST`, default `"127.0.0.1"`.
+    pub host: String,
+    /// `XBA_PORT`, default `8080`.
+    pub port: u16,
+    /// `XBA_DB_PATH`, default `"./data/xba.db"`; stored for the SQLite milestone.
+    pub db_path: PathBuf,
+    /// `XBA_SECRET_KEY`, required; never logged.
+    pub secret_key: String,
+    /// `XBA_STATIC_DIR`, default `"./frontend/dist"`; root for serving the built UI.
+    pub static_dir: PathBuf,
+    /// `XBA_MAX_BODY_BYTES`, default `1_048_576`; applied via `DefaultBodyLimit`.
+    pub max_body_bytes: usize,
+    /// `XBA_MAX_BROWSER_SESSIONS`, default `4`; stored for the session milestone.
+    pub max_browser_sessions: u32,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("db_path", &self.db_path)
+            .field("secret_key", &"[redacted]")
+            .field("static_dir", &self.static_dir)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_browser_sessions", &self.max_browser_sessions)
+            .finish()
+    }
+}
+
+/// The environment variable names `Config` reads, in field order.
+const CONFIG_VARS: [&str; 7] = [
+    "XBA_HOST",
+    "XBA_PORT",
+    "XBA_DB_PATH",
+    "XBA_SECRET_KEY",
+    "XBA_STATIC_DIR",
+    "XBA_MAX_BODY_BYTES",
+    "XBA_MAX_BROWSER_SESSIONS",
+];
+
+/// Parse configuration from name/value pairs; missing optional variables
+/// take defaults, `XBA_SECRET_KEY` is required. Errors name the variable;
+/// error messages never echo the secret value.
+pub fn config_from_pairs<'a>(
+    vars: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<Config, String> {
+    let lookup: HashMap<&str, Option<&str>> = vars.into_iter().collect();
+    let get = |name: &str| lookup.get(name).copied().flatten();
+
+    let host = match get("XBA_HOST") {
+        None => "127.0.0.1".to_owned(),
+        Some("") => return Err("XBA_HOST: value must not be empty".to_owned()),
+        Some(value) => value.to_owned(),
+    };
+    let port = optional_parse("XBA_PORT", get("XBA_PORT"), 8080)?;
+    let db_path = get("XBA_DB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./data/xba.db"));
+    let secret_key = match get("XBA_SECRET_KEY") {
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => return Err("XBA_SECRET_KEY must be set to a non-empty value".to_owned()),
+    };
+    let static_dir = get("XBA_STATIC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./frontend/dist"));
+    let max_body_bytes =
+        optional_parse("XBA_MAX_BODY_BYTES", get("XBA_MAX_BODY_BYTES"), 1_048_576)?;
+    let max_browser_sessions = optional_parse(
+        "XBA_MAX_BROWSER_SESSIONS",
+        get("XBA_MAX_BROWSER_SESSIONS"),
+        4,
+    )?;
+
+    Ok(Config {
+        host,
+        port,
+        db_path,
+        secret_key,
+        static_dir,
+        max_body_bytes,
+        max_browser_sessions,
+    })
+}
+
+/// Read the process environment for the `XBA_*` variables and parse them.
+pub fn config_from_env() -> Result<Config, String> {
+    let values: Vec<Option<String>> = CONFIG_VARS
+        .iter()
+        .map(|name| std::env::var(name).ok())
+        .collect();
+    let pairs: Vec<(&str, Option<&str>)> = CONFIG_VARS
+        .iter()
+        .copied()
+        .zip(values.iter())
+        .map(|(name, value)| (name, value.as_deref()))
+        .collect();
+    config_from_pairs(pairs)
+}
+
+fn optional_parse<T: std::str::FromStr>(
+    name: &str,
+    value: Option<&str>,
+    default: T,
+) -> Result<T, String> {
+    match value {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse::<T>()
+            .map_err(|_| format!("{name}: invalid value {raw:?}")),
+    }
+}
+
+/// Router: `GET /health` plus the built frontend served from
+/// `config.static_dir`, falling back to `index.html` for SPA routes.
+/// Request lines are logged at INFO (method, path, status, duration);
+/// bodies and headers are never logged (PRD section 12).
+pub fn build_router(config: &Config) -> Router {
+    let static_dir = config.static_dir.clone();
+    let index_file = static_dir.join("index.html");
+    Router::new()
+        .route("/health", get(health))
+        .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index_file)))
+        .layer(DefaultBodyLimit::max(config.max_body_bytes))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                .on_request(DefaultOnRequest::new().level(Level::INFO))
+                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+        )
+}
+
+#[derive(serde::Serialize)]
+struct HealthStatus {
+    status: String,
+    version: String,
+}
+
+async fn health() -> Json<HealthStatus> {
+    Json(HealthStatus {
+        status: "ok".to_owned(),
+        version: crate::VERSION.to_owned(),
+    })
+}
+
+/// Bind `host:port` and serve the router until shutdown (Ctrl-C or SIGTERM).
+/// The startup log line never includes the secret key (PRD section 12).
+pub async fn run(config: Config) -> std::io::Result<()> {
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(
+        addr = %addr,
+        db_path = %config.db_path.display(),
+        static_dir = %config.static_dir.display(),
+        max_browser_sessions = config.max_browser_sessions,
+        "server listening"
+    );
+    let router = build_router(&config);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    let sigterm = {
+        let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        async move {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let sigterm = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+
+    fn test_config(static_dir: &std::path::Path) -> super::Config {
+        super::Config {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            db_path: std::path::PathBuf::from("./data/xba.db"),
+            secret_key: "test-secret".into(),
+            static_dir: static_dir.to_path_buf(),
+            max_body_bytes: 1_048_576,
+            max_browser_sessions: 4,
+        }
+    }
+
+    fn temp_static_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xba-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<html>xba-test</html>").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn health_route_returns_200_with_status_and_version() {
+        let router = super::build_router(&test_config(std::path::Path::new("/nonexistent")));
+        let res = router
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["version"], crate::VERSION);
+    }
+
+    #[tokio::test]
+    async fn unknown_path_falls_back_to_index_html() {
+        let dir = temp_static_dir();
+        let router = super::build_router(&test_config(&dir));
+        for uri in ["/", "/some/spa/route"] {
+            let res = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "uri: {uri}");
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), b"<html>xba-test</html>", "uri: {uri}");
+        }
+    }
+
+    fn config(vars: &[(&str, Option<&str>)]) -> Result<super::Config, String> {
+        super::config_from_pairs(vars.iter().copied())
+    }
+
+    #[test]
+    fn defaults_for_optional_vars() {
+        let cfg = config(&[("XBA_SECRET_KEY", Some("test-secret"))]).unwrap();
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, 8080);
+        assert_eq!(cfg.db_path, PathBuf::from("./data/xba.db"));
+        assert_eq!(cfg.static_dir, PathBuf::from("./frontend/dist"));
+        assert_eq!(cfg.max_body_bytes, 1_048_576);
+        assert_eq!(cfg.max_browser_sessions, 4);
+        assert_eq!(cfg.secret_key, "test-secret");
+    }
+
+    #[test]
+    fn parses_all_vars() {
+        let cfg = config(&[
+            ("XBA_HOST", Some("0.0.0.0")),
+            ("XBA_PORT", Some("9000")),
+            ("XBA_DB_PATH", Some("/tmp/xba.db")),
+            ("XBA_SECRET_KEY", Some("s3cret")),
+            ("XBA_STATIC_DIR", Some("/srv/xba/ui")),
+            ("XBA_MAX_BODY_BYTES", Some("2048")),
+            ("XBA_MAX_BROWSER_SESSIONS", Some("8")),
+        ])
+        .unwrap();
+        assert_eq!(cfg.host, "0.0.0.0");
+        assert_eq!(cfg.port, 9000);
+        assert_eq!(cfg.db_path, PathBuf::from("/tmp/xba.db"));
+        assert_eq!(cfg.static_dir, PathBuf::from("/srv/xba/ui"));
+        assert_eq!(cfg.max_body_bytes, 2048);
+        assert_eq!(cfg.max_browser_sessions, 8);
+        assert_eq!(cfg.secret_key, "s3cret");
+    }
+
+    #[test]
+    fn missing_secret_key_fails() {
+        let err = config(&[]).unwrap_err();
+        assert!(err.contains("XBA_SECRET_KEY"), "error: {err}");
+    }
+
+    #[test]
+    fn empty_secret_key_fails() {
+        let err = config(&[("XBA_SECRET_KEY", Some(""))]).unwrap_err();
+        assert!(err.contains("XBA_SECRET_KEY"), "error: {err}");
+    }
+
+    #[test]
+    fn invalid_port_fails() {
+        let err = config(&[("XBA_SECRET_KEY", Some("s")), ("XBA_PORT", Some("abc"))]).unwrap_err();
+        assert!(err.contains("XBA_PORT"), "error: {err}");
+    }
+
+    #[test]
+    fn invalid_limit_fails() {
+        let err = config(&[
+            ("XBA_SECRET_KEY", Some("s")),
+            ("XBA_MAX_BODY_BYTES", Some("abc")),
+        ])
+        .unwrap_err();
+        assert!(err.contains("XBA_MAX_BODY_BYTES"), "error: {err}");
+    }
+
+    #[test]
+    fn empty_port_fails() {
+        let err = config(&[("XBA_SECRET_KEY", Some("s")), ("XBA_PORT", Some(""))]).unwrap_err();
+        assert!(err.contains("XBA_PORT"), "error: {err}");
+    }
+
+    #[test]
+    fn empty_host_fails() {
+        let err = config(&[("XBA_HOST", Some("")), ("XBA_SECRET_KEY", Some("s"))]).unwrap_err();
+        assert!(err.contains("XBA_HOST"), "error: {err}");
+    }
+
+    #[test]
+    fn debug_output_never_includes_secret_key() {
+        let cfg = config(&[("XBA_SECRET_KEY", Some("super-secret-value"))]).unwrap();
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains("super-secret-value"),
+            "secret leaked in Debug output: {rendered}"
+        );
+    }
+}
