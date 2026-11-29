@@ -38,6 +38,23 @@ XBA_SECRET_KEY=dev-only-secret cargo run   # run the Axum server (defaults
 | `XBA_MAX_BODY_BYTES` | `1048576` | Request body size limit |
 | `XBA_MAX_BROWSER_SESSIONS` | `4` | Concurrent browser session cap (unused until the sessions milestone) |
 
+## Persistence
+
+SQLite via **rusqlite** with the `bundled` feature (PRD section 17.9: exactly
+one database library). rusqlite was chosen over SQLx for its minimal footprint:
+no build-time database setup, no compile-time query checking or offline cache
+machinery, and synchronous calls are fine for a local SQLite file (PRD section
+13: no unnecessary infrastructure).
+
+The schema is created by simple, ordered migrations held as SQL strings in
+`src/persistence.rs`. The applied count is tracked by `PRAGMA user_version`
+(stored in the database header — no tracking table). Migrations are idempotent:
+each runs in its own transaction with the version bump inside it, so an
+interrupted run leaves either the old or the new version, never partial DDL,
+and re-running against a fully migrated database is a no-op. The server opens
+and migrates the database at `XBA_DB_PATH` during startup and fails fast on
+error.
+
 ## Frontend (`frontend/`)
 
 ```sh
