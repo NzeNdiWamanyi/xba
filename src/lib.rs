@@ -6,7 +6,8 @@
 /// Crate version, from the cargo manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// HTTP server: routing, configuration, health check (PRD section 4, 5).
+/// HTTP server: environment-based configuration, routing, health check
+/// (PRD section 4, 5, 11).
 pub mod server;
 
 /// SQLite persistence: migrations and schema (PRD section 10).
