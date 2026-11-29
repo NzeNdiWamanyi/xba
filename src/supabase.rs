@@ -182,8 +182,10 @@ impl SupabaseClient {
     }
 }
 
+// The stub is `pub(crate)` (items marked where the server tests need them)
+// so the session-route tests can reuse one PostgREST stub implementation.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -196,7 +198,7 @@ mod tests {
 
     /// Service key the stub expects; requests with any other `apikey`
     /// header get 401 (realistic PostgREST behavior).
-    const SERVICE_KEY: &str = "svc-test-key";
+    pub(crate) const SERVICE_KEY: &str = "svc-test-key";
     /// Device token hash the stub recognizes as alice's active device.
     const ALICE_HASH: &str = "hash-alice";
 
@@ -217,13 +219,25 @@ mod tests {
         }
     }
 
-    /// State shared between the stub server and the test.
-    #[derive(Clone, Default)]
-    struct StubState {
+    /// State shared between the stub server and the test. The recognized
+    /// device token hash is configurable so other modules' tests can log in
+    /// with their own token; request inspection stays private to the
+    /// Supabase client tests.
+    #[derive(Clone)]
+    pub(crate) struct StubState {
         requests: Arc<Mutex<Vec<StubRequest>>>,
+        recognized_hash: String,
     }
 
     impl StubState {
+        /// Stub recognizing `device_token_hash` as the one active device.
+        fn new(device_token_hash: &str) -> Self {
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                recognized_hash: device_token_hash.to_owned(),
+            }
+        }
+
         /// Records a request; called from inside the stub handlers.
         fn record(&self, method: &str, uri: &Uri, headers: &HeaderMap, body: &str) {
             let headers = headers
@@ -250,14 +264,19 @@ mod tests {
         }
     }
 
+    /// Spawns the stub recognizing [`ALICE_HASH`] as alice's active device.
+    pub(crate) async fn spawn_stub() -> (String, StubState) {
+        spawn_stub_matching(ALICE_HASH).await
+    }
+
     /// Spawns the PostgREST stub serving `GET`/`PATCH /rest/v1/devices` on
-    /// `127.0.0.1:0`. `GET` returns the alice row when the query filters on
-    /// [`ALICE_HASH`], `[]` for any other hash, and 401 when the `apikey`
-    /// header does not match [`SERVICE_KEY`]. `PATCH` requests are recorded
-    /// and answered with 204. Returns the stub's base URL and the shared
-    /// state the test can inspect.
-    async fn spawn_stub() -> (String, StubState) {
-        let state = StubState::default();
+    /// `127.0.0.1:0`, treating `device_token_hash` as the one active device
+    /// hash. `GET` returns the alice row when the query filters on it, `[]`
+    /// for any other hash, and 401 when the `apikey` header does not match
+    /// [`SERVICE_KEY`]. `PATCH` requests are recorded and answered with 204.
+    /// Returns the stub's base URL and the shared state the test can inspect.
+    pub(crate) async fn spawn_stub_matching(device_token_hash: &str) -> (String, StubState) {
+        let state = StubState::new(device_token_hash);
         let app = Router::new()
             .route("/rest/v1/devices", get(get_devices).patch(patch_devices))
             .with_state(state.clone());
@@ -287,7 +306,7 @@ mod tests {
         if uri
             .query()
             .unwrap_or_default()
-            .contains(&format!("device_token_hash=eq.{ALICE_HASH}"))
+            .contains(&format!("device_token_hash=eq.{}", state.recognized_hash))
         {
             (
                 StatusCode::OK,

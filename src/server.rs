@@ -3,13 +3,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
 use tracing::Level;
+
+use crate::auth::AppState;
 
 /// Server configuration, read from `XBA_*` environment variables (PRD
 /// section 14). No config files; missing optional variables take defaults,
@@ -175,23 +178,28 @@ fn optional_parse<T: std::str::FromStr>(
     }
 }
 
-/// Router: `GET /health` plus the built frontend served from
-/// `config.static_dir`, falling back to `index.html` for SPA routes.
-/// Request lines are logged at INFO (method, path, status, duration);
-/// bodies and headers are never logged (PRD section 12).
-pub fn build_router(config: &Config) -> Router {
-    let static_dir = config.static_dir.clone();
+/// Router: `GET /health`, the auth routes (`POST /auth/session`,
+/// `GET /api/auth/config`, `GET /api/me` — issue #5) plus the built frontend
+/// served from `app.config.static_dir`, falling back to `index.html` for SPA
+/// routes. Request lines are logged at INFO (method, path, status, duration);
+/// bodies, headers and cookie values are never logged (PRD section 12).
+pub fn build_router(app: &AppState) -> Router {
+    let static_dir = app.config.static_dir.clone();
     let index_file = static_dir.join("index.html");
     Router::new()
         .route("/health", get(health))
+        .route("/auth/session", post(crate::auth::post_auth_session))
+        .route("/api/auth/config", get(crate::auth::auth_config))
+        .route("/api/me", get(crate::auth::get_api_me))
         .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index_file)))
-        .layer(DefaultBodyLimit::max(config.max_body_bytes))
+        .layer(DefaultBodyLimit::max(app.config.max_body_bytes))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
                 .on_request(DefaultOnRequest::new().level(Level::INFO))
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
+        .with_state(app.clone())
 }
 
 #[derive(serde::Serialize)]
@@ -222,12 +230,15 @@ fn init_db(config: &Config) -> std::io::Result<(crate::persistence::Db, i64)> {
 /// Bind `host:port` and serve the router until shutdown (Ctrl-C or SIGTERM).
 /// The startup log line never includes the secret key (PRD section 12).
 pub async fn run(config: Config) -> std::io::Result<()> {
-    let (_db, schema_version) = init_db(&config)?;
+    let (db, schema_version) = init_db(&config)?;
     tracing::info!(
         db_path = %config.db_path.display(),
         schema_version,
         "database ready"
     );
+    let supabase =
+        crate::supabase::SupabaseClient::new(&config.supabase_url, &config.supabase_service_key)
+            .map_err(std::io::Error::other)?;
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(
@@ -237,7 +248,13 @@ pub async fn run(config: Config) -> std::io::Result<()> {
         max_browser_sessions = config.max_browser_sessions,
         "server listening"
     );
-    let router = build_router(&config);
+    let app = AppState {
+        config,
+        db: Arc::new(db),
+        supabase,
+        limiter: Arc::new(crate::auth::LoginLimiter),
+    };
+    let router = build_router(&app);
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -264,8 +281,56 @@ async fn shutdown_signal() {
 mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use axum::response::Response;
     use std::path::PathBuf;
     use tower::ServiceExt;
+
+    use crate::auth::{self, AppState};
+    use crate::supabase::tests::{spawn_stub, spawn_stub_matching, SERVICE_KEY};
+    use crate::supabase::SupabaseClient;
+
+    /// App state for router tests: migrated in-memory database, default
+    /// limiter, and a Supabase client pointed at `http://127.0.0.1:1`
+    /// (unreachable — the login tests that exercise Supabase override it via
+    /// [`test_state_with_supabase`]).
+    fn test_state(static_dir: &std::path::Path) -> AppState {
+        let supabase = SupabaseClient::new("http://127.0.0.1:1", "svc-key").unwrap();
+        test_state_with_supabase(static_dir, supabase)
+    }
+
+    /// [`test_state`] with a caller-chosen Supabase client (usually one
+    /// built against a freshly spawned stub server).
+    fn test_state_with_supabase(
+        static_dir: &std::path::Path,
+        supabase: SupabaseClient,
+    ) -> AppState {
+        let db = crate::persistence::Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        AppState {
+            config: test_config(static_dir),
+            db: std::sync::Arc::new(db),
+            supabase,
+            limiter: std::sync::Arc::new(auth::LoginLimiter),
+        }
+    }
+
+    /// `POST /auth/session` request with a JSON body.
+    fn post_login(body: &serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/auth/session")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// Response body parsed as JSON.
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
 
     fn test_config(static_dir: &std::path::Path) -> super::Config {
         super::Config {
@@ -300,7 +365,8 @@ mod tests {
 
     #[tokio::test]
     async fn health_route_returns_200_with_status_and_version() {
-        let router = super::build_router(&test_config(std::path::Path::new("/nonexistent")));
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let router = super::build_router(&app);
         let res = router
             .oneshot(
                 Request::builder()
@@ -322,7 +388,8 @@ mod tests {
     #[tokio::test]
     async fn unknown_path_falls_back_to_index_html() {
         let dir = temp_static_dir();
-        let router = super::build_router(&test_config(&dir));
+        let app = test_state(&dir);
+        let router = super::build_router(&app);
         for uri in ["/", "/some/spa/route"] {
             let res = router
                 .clone()
@@ -335,6 +402,205 @@ mod tests {
                 .unwrap();
             assert_eq!(bytes.as_ref(), b"<html>xba-test</html>", "uri: {uri}");
         }
+    }
+
+    // --- Session routes and auth extractor (issue #5) -----------------------
+
+    #[tokio::test]
+    async fn post_auth_session_sets_secure_cookie_attributes() {
+        let device_token = "device-secret-for-alice";
+        let (stub_url, _stub) = spawn_stub_matching(&auth::hash_token(device_token)).await;
+        let supabase = SupabaseClient::new(&stub_url, SERVICE_KEY).unwrap();
+        let app = test_state_with_supabase(std::path::Path::new("/nonexistent"), supabase);
+        let res = super::build_router(&app)
+            .oneshot(post_login(
+                &serde_json::json!({ "device_token": device_token }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cookies: Vec<String> = res
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(cookies.len(), 2, "session + csrf cookies, got {cookies:?}");
+        let json = body_json(res).await;
+        assert_eq!(json["telegram_username"], "alice");
+        let max_age = format!("Max-Age={}", u64::from(app.config.session_ttl_hours) * 3600);
+        let session_cookie = cookies
+            .iter()
+            .find(|cookie| cookie.starts_with(&format!("{}=", auth::SESSION_COOKIE)))
+            .expect("session cookie must be set");
+        for attribute in [
+            "HttpOnly",
+            "Secure",
+            "SameSite=Lax",
+            "Path=/",
+            max_age.as_str(),
+        ] {
+            assert!(
+                session_cookie.contains(attribute),
+                "session cookie {session_cookie:?} missing {attribute}"
+            );
+        }
+        let csrf_cookie = cookies
+            .iter()
+            .find(|cookie| cookie.starts_with(&format!("{}=", auth::CSRF_COOKIE)))
+            .expect("csrf cookie must be set");
+        for attribute in ["Secure", "SameSite=Lax", "Path=/"] {
+            assert!(
+                csrf_cookie.contains(attribute),
+                "csrf cookie {csrf_cookie:?} missing {attribute}"
+            );
+        }
+        assert!(
+            !csrf_cookie.contains("HttpOnly"),
+            "csrf cookie must stay readable by JS: {csrf_cookie}"
+        );
+
+        // The issued cookie validates against the store with the login's
+        // identity and device hash.
+        let token = session_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .strip_prefix(&format!("{}=", auth::SESSION_COOKIE))
+            .unwrap()
+            .to_owned();
+        let stored = auth::valid_session(&app.db, &token).expect("issued session must validate");
+        assert_eq!(stored.telegram_username, "alice");
+        assert_eq!(stored.device_token_hash, auth::hash_token(device_token));
+    }
+
+    #[tokio::test]
+    async fn post_auth_session_rejects_unknown_device() {
+        let (stub_url, _stub) = spawn_stub().await;
+        let supabase = SupabaseClient::new(&stub_url, SERVICE_KEY).unwrap();
+        let app = test_state_with_supabase(std::path::Path::new("/nonexistent"), supabase);
+        let res = super::build_router(&app)
+            .oneshot(post_login(
+                &serde_json::json!({ "device_token": "nobody-has-this" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(res.headers().get_all("set-cookie").iter().count(), 0);
+        let json = body_json(res).await;
+        assert_eq!(
+            json,
+            serde_json::json!({ "detail": "invalid device token" })
+        );
+    }
+
+    #[tokio::test]
+    async fn post_auth_session_maps_supabase_errors() {
+        // Supabase reachable but rejecting the device lookup (401) is a bad
+        // token, not an outage: 401, same message as an unknown device.
+        let (stub_url, _stub) = spawn_stub().await;
+        let supabase = SupabaseClient::new(&stub_url, "not-the-service-key").unwrap();
+        let app = test_state_with_supabase(std::path::Path::new("/nonexistent"), supabase);
+        let res = super::build_router(&app)
+            .oneshot(post_login(&serde_json::json!({ "device_token": "t" })))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let json = body_json(res).await;
+        assert_eq!(
+            json,
+            serde_json::json!({ "detail": "invalid device token" })
+        );
+
+        // Supabase unreachable is an outage: 503.
+        let supabase = SupabaseClient::new("http://127.0.0.1:1", SERVICE_KEY).unwrap();
+        let app = test_state_with_supabase(std::path::Path::new("/nonexistent"), supabase);
+        let res = super::build_router(&app)
+            .oneshot(post_login(&serde_json::json!({ "device_token": "t" })))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let json = body_json(res).await;
+        assert_eq!(
+            json,
+            serde_json::json!({ "detail": "login service unavailable" })
+        );
+    }
+
+    #[tokio::test]
+    async fn get_api_me_requires_session() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let router = super::build_router(&app);
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        // A cookie that does not name a live session is rejected the same way.
+        let res = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .header(
+                        "cookie",
+                        format!("{}=not-a-real-token", auth::SESSION_COOKIE),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn get_api_me_returns_username_with_valid_session() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let user_id = auth::upsert_telegram_user(&app.db, 7, "bob").unwrap();
+        let token = auth::create_session(&app.db, user_id, "device-hash", 168).unwrap();
+        let res = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/me")
+                    .header("cookie", format!("{}={token}", auth::SESSION_COOKIE))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(json, serde_json::json!({ "telegram_username": "bob" }));
+    }
+
+    #[tokio::test]
+    async fn auth_config_returns_supabase_url_and_anon_key() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let res = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "supabase_url": "http://supabase.test",
+                "anon_key": "anon-key"
+            })
+        );
     }
 
     fn temp_db_dir(tag: &str) -> std::path::PathBuf {

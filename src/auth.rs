@@ -1,9 +1,11 @@
-//! Authentication store — token primitives, Telegram user upsert and the
-//! SQLite session lifecycle (issue #5). Session tokens are 256 bits of OS
-//! randomness handed to the browser as the `xba_session` cookie; only their
-//! sha256 hex is persisted as the `sessions.id` primary key, so a database
-//! dump never yields a usable credential. Expired rows are removed lazily on
-//! lookup misses — no sweeper thread.
+//! Authentication — token primitives, the SQLite session lifecycle, the
+//! shared application state, the `AuthUser` extractor and the session routes
+//! (issue #5). Session tokens are 256 bits of OS randomness handed to the
+//! browser as the `xba_session` cookie; only their sha256 hex is persisted as
+//! the `sessions.id` primary key, so a database dump never yields a usable
+//! credential. Expired rows are removed lazily on lookup misses — no sweeper
+//! thread. Rejection responses are logged at debug level; token values never
+//! appear in logs.
 
 use chrono::Duration;
 use rand::rngs::OsRng;
@@ -11,7 +13,15 @@ use rand::RngCore;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 
+use axum::extract::{FromRequestParts, State};
+use axum::http::header::COOKIE;
+use axum::http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+
 use crate::persistence::Db;
+use crate::supabase::SupabaseError;
 
 /// Browser cookie carrying the raw session token (issue #5).
 pub const SESSION_COOKIE: &str = "xba_session";
@@ -147,6 +157,234 @@ pub fn delete_session(db: &Db, raw_token: &str) -> rusqlite::Result<()> {
         )?;
         Ok(())
     })
+}
+
+/// Fixed-window per-IP login rate limiter for `POST /auth/session` (issue
+/// #5). One instance lives in [`AppState`] so every login request shares the
+/// same counters; the windowing logic and its route wiring arrive with the
+/// login rate-limiting milestone.
+#[derive(Debug, Default)]
+pub struct LoginLimiter;
+
+/// State threaded through every handler and extractor (issue #5). Cloning is
+/// cheap: the SQLite store is one mutex-guarded connection behind an `Arc`,
+/// and the Supabase client and limiter are shared handles.
+#[derive(Clone)]
+pub struct AppState {
+    /// Startup configuration: session TTL, Supabase URL and anon key, limits.
+    pub config: crate::server::Config,
+    /// Migrated SQLite store (users, sessions, browser sessions).
+    pub db: std::sync::Arc<Db>,
+    /// Supabase REST client validating device tokens.
+    pub supabase: crate::supabase::SupabaseClient,
+    /// Shared login rate limiter for `POST /auth/session`.
+    pub limiter: std::sync::Arc<LoginLimiter>,
+}
+
+/// A JSON error body: `{"detail": "..."}`.
+#[derive(Serialize)]
+struct ErrorDetail {
+    detail: &'static str,
+}
+
+/// `status` + `{"detail": ...}` — the shape of every auth rejection.
+fn error_response(status: StatusCode, detail: &'static str) -> Response {
+    (status, Json(ErrorDetail { detail })).into_response()
+}
+
+/// First value of cookie `name` across all `Cookie` headers, or `None`.
+/// Cookie values are never logged — this helper handles session tokens.
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|header| {
+            header
+                .split(';')
+                .filter_map(|pair| {
+                    let (cookie_name, value) = pair.trim().split_once('=')?;
+                    cookie_name.trim().eq(name).then(|| value.trim().to_owned())
+                })
+                .next()
+        })
+}
+
+/// Authenticated caller, extracted from the [`SESSION_COOKIE`] cookie.
+/// Handlers taking `AuthUser` are unreachable without a live session:
+/// missing, unknown and expired cookies all reject with
+/// `401 {"detail":"unauthorized"}` before the handler runs. Rejections are
+/// logged at debug level; cookie values never appear in logs.
+#[derive(Debug, Clone)]
+pub struct AuthUser {
+    /// Local `users.id` owning the session.
+    pub user_id: i64,
+    /// Telegram username of that user.
+    pub telegram_username: String,
+}
+
+impl FromRequestParts<AppState> for AuthUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let reject = |reason: &str| {
+            tracing::debug!("auth rejected: {reason}");
+            error_response(StatusCode::UNAUTHORIZED, "unauthorized")
+        };
+        let Some(raw_token) = cookie_value(&parts.headers, SESSION_COOKIE) else {
+            return Err(reject("no session cookie"));
+        };
+        match valid_session(&state.db, &raw_token) {
+            Some(session) => Ok(AuthUser {
+                user_id: session.user_id,
+                telegram_username: session.telegram_username,
+            }),
+            None => Err(reject("unknown or expired session")),
+        }
+    }
+}
+
+/// `GET /api/auth/config` response — the bootstrap the login view needs to
+/// reach the Supabase edge functions directly (issue #5).
+#[derive(Serialize)]
+struct AuthConfigResponse {
+    supabase_url: String,
+    anon_key: String,
+}
+
+/// `GET /api/auth/config` — public; serves the Supabase project URL and the
+/// anon key (the service key never leaves the server).
+pub(crate) async fn auth_config(State(app): State<AppState>) -> Response {
+    Json(AuthConfigResponse {
+        supabase_url: app.config.supabase_url.clone(),
+        anon_key: app.config.supabase_anon_key.clone(),
+    })
+    .into_response()
+}
+
+/// `POST /auth/session` request body (`pub(crate)`: it appears in the
+/// handler's extractor position, which the routing generics expose).
+#[derive(Deserialize)]
+pub(crate) struct LoginRequest {
+    device_token: String,
+}
+
+/// `POST /auth/session` success body.
+#[derive(Serialize)]
+struct LoginResponse {
+    telegram_username: String,
+}
+
+/// `POST /auth/session` — exchanges a device token for session cookies
+/// (issue #5). The presented token is hashed and checked against Supabase's
+/// `devices` table; unknown devices and Supabase rejections fail closed with
+/// one shared `401` (never revealing which), transport failures surface as
+/// `503`. On success the Telegram identity is upserted locally, a session
+/// row is created, and the raw session token plus a CSRF token go to the
+/// browser as cookies. The device heartbeat (`touch_device`) runs
+/// best-effort in the background.
+pub(crate) async fn post_auth_session(
+    State(app): State<AppState>,
+    Json(request): Json<LoginRequest>,
+) -> Response {
+    let device_token_hash = hash_token(&request.device_token);
+    let device = match app.supabase.find_active_device(&device_token_hash).await {
+        Ok(Some(device)) => device,
+        Ok(None) => {
+            tracing::debug!("login rejected: no active device for the presented token");
+            return error_response(StatusCode::UNAUTHORIZED, "invalid device token");
+        }
+        // A Supabase-level rejection (revoked mid-flight, service role
+        // denied, ...) is still "not a live device": same 401, no detail.
+        Err(SupabaseError::Status(status)) => {
+            tracing::debug!(
+                status,
+                "login rejected: device lookup answered with an error status"
+            );
+            return error_response(StatusCode::UNAUTHORIZED, "invalid device token");
+        }
+        Err(SupabaseError::Http(error)) => {
+            tracing::warn!(error = %error, "login unavailable: device lookup failed");
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, "login service unavailable");
+        }
+    };
+
+    let user_id =
+        match upsert_telegram_user(&app.db, device.telegram_user_id, &device.telegram_username) {
+            Ok(user_id) => user_id,
+            Err(error) => {
+                tracing::error!(error = %error, "login failed: user upsert failed");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "login failed");
+            }
+        };
+    let token = match create_session(
+        &app.db,
+        user_id,
+        &device_token_hash,
+        app.config.session_ttl_hours,
+    ) {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::error!(error = %error, "login failed: session creation failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "login failed");
+        }
+    };
+    let csrf = generate_token();
+
+    // Heartbeat: `last_seen_at = now` for this device. Best-effort — the
+    // login never waits for it and a failure is only a warning.
+    let supabase = app.supabase.clone();
+    let heartbeat_hash = device_token_hash.clone();
+    tokio::spawn(async move {
+        if let Err(error) = supabase.touch_device(&heartbeat_hash).await {
+            tracing::warn!(error = %error, "device heartbeat failed");
+        }
+    });
+
+    let mut response = (
+        StatusCode::OK,
+        Json(LoginResponse {
+            telegram_username: device.telegram_username,
+        }),
+    )
+        .into_response();
+    let session_cookie = format!(
+        "{SESSION_COOKIE}={token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
+        u64::from(app.config.session_ttl_hours) * 3600
+    );
+    let csrf_cookie = format!("{CSRF_COOKIE}={csrf}; Secure; SameSite=Lax; Path=/");
+    match (
+        HeaderValue::from_str(&session_cookie),
+        HeaderValue::from_str(&csrf_cookie),
+    ) {
+        (Ok(session_value), Ok(csrf_value)) => {
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, session_value);
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, csrf_value);
+            response
+        }
+        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "login failed"),
+    }
+}
+
+/// `GET /api/me` response body.
+#[derive(Serialize)]
+struct MeResponse {
+    telegram_username: String,
+}
+
+/// `GET /api/me` — identity of the caller's session (issue #5).
+pub(crate) async fn get_api_me(user: AuthUser) -> Response {
+    Json(MeResponse {
+        telegram_username: user.telegram_username,
+    })
+    .into_response()
 }
 
 #[cfg(test)]
