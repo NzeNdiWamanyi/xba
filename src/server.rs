@@ -14,7 +14,7 @@ use tracing::Level;
 /// Server configuration, read from `XBA_*` environment variables (PRD
 /// section 14). No config files; missing optional variables take defaults,
 /// `XBA_SECRET_KEY` is required and must be non-empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     /// `XBA_HOST`, default `"127.0.0.1"`.
     pub host: String,
@@ -30,6 +30,20 @@ pub struct Config {
     pub max_body_bytes: usize,
     /// `XBA_MAX_BROWSER_SESSIONS`, default `4`; stored for the session milestone.
     pub max_browser_sessions: u32,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("db_path", &self.db_path)
+            .field("secret_key", &"[redacted]")
+            .field("static_dir", &self.static_dir)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_browser_sessions", &self.max_browser_sessions)
+            .finish()
+    }
 }
 
 /// The environment variable names `Config` reads, in field order.
@@ -321,5 +335,15 @@ mod tests {
     fn empty_port_fails() {
         let err = config(&[("XBA_SECRET_KEY", Some("s")), ("XBA_PORT", Some(""))]).unwrap_err();
         assert!(err.contains("XBA_PORT"), "error: {err}");
+    }
+
+    #[test]
+    fn debug_output_never_includes_secret_key() {
+        let cfg = config(&[("XBA_SECRET_KEY", Some("super-secret-value"))]).unwrap();
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains("super-secret-value"),
+            "secret leaked in Debug output: {rendered}"
+        );
     }
 }
