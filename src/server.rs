@@ -13,7 +13,7 @@ use tracing::Level;
 
 /// Server configuration, read from `XBA_*` environment variables (PRD
 /// section 14). No config files; missing optional variables take defaults,
-/// `XBA_SECRET_KEY` is required and must be non-empty.
+/// `XBA_SECRET_KEY` and the Supabase variables are required and non-empty.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     /// `XBA_HOST`, default `"127.0.0.1"`.
@@ -30,6 +30,16 @@ pub struct Config {
     pub max_body_bytes: usize,
     /// `XBA_MAX_BROWSER_SESSIONS`, default `4`; stored for the session milestone.
     pub max_browser_sessions: u32,
+    /// `XBA_SUPABASE_URL`, required; base URL of the Supabase project.
+    pub supabase_url: String,
+    /// `XBA_SUPABASE_SERVICE_ROLE_KEY`, required; never logged.
+    pub supabase_service_key: String,
+    /// `XBA_SUPABASE_ANON_KEY`, required.
+    pub supabase_anon_key: String,
+    /// `XBA_SESSION_TTL_HOURS`, default `168`; session lifetime in hours.
+    pub session_ttl_hours: u32,
+    /// `XBA_LOGIN_RATE_LIMIT_PER_MIN`, default `10`; stored for the session milestone.
+    pub login_rate_limit_per_min: u32,
 }
 
 impl std::fmt::Debug for Config {
@@ -42,12 +52,17 @@ impl std::fmt::Debug for Config {
             .field("static_dir", &self.static_dir)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_browser_sessions", &self.max_browser_sessions)
+            .field("supabase_url", &self.supabase_url)
+            .field("supabase_service_key", &"[redacted]")
+            .field("supabase_anon_key", &self.supabase_anon_key)
+            .field("session_ttl_hours", &self.session_ttl_hours)
+            .field("login_rate_limit_per_min", &self.login_rate_limit_per_min)
             .finish()
     }
 }
 
 /// The environment variable names `Config` reads, in field order.
-const CONFIG_VARS: [&str; 7] = [
+const CONFIG_VARS: [&str; 12] = [
     "XBA_HOST",
     "XBA_PORT",
     "XBA_DB_PATH",
@@ -55,11 +70,16 @@ const CONFIG_VARS: [&str; 7] = [
     "XBA_STATIC_DIR",
     "XBA_MAX_BODY_BYTES",
     "XBA_MAX_BROWSER_SESSIONS",
+    "XBA_SUPABASE_URL",
+    "XBA_SUPABASE_SERVICE_ROLE_KEY",
+    "XBA_SUPABASE_ANON_KEY",
+    "XBA_SESSION_TTL_HOURS",
+    "XBA_LOGIN_RATE_LIMIT_PER_MIN",
 ];
 
 /// Parse configuration from name/value pairs; missing optional variables
-/// take defaults, `XBA_SECRET_KEY` is required. Errors name the variable;
-/// error messages never echo the secret value.
+/// take defaults, `XBA_SECRET_KEY` and the Supabase variables are required.
+/// Errors name the variable; error messages never echo the secret value.
 pub fn config_from_pairs<'a>(
     vars: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
 ) -> Result<Config, String> {
@@ -89,6 +109,27 @@ pub fn config_from_pairs<'a>(
         get("XBA_MAX_BROWSER_SESSIONS"),
         4,
     )?;
+    let supabase_url = match get("XBA_SUPABASE_URL") {
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => return Err("XBA_SUPABASE_URL must be set to a non-empty value".to_owned()),
+    };
+    let supabase_service_key = match get("XBA_SUPABASE_SERVICE_ROLE_KEY") {
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => {
+            return Err("XBA_SUPABASE_SERVICE_ROLE_KEY must be set to a non-empty value".to_owned())
+        }
+    };
+    let supabase_anon_key = match get("XBA_SUPABASE_ANON_KEY") {
+        Some(value) if !value.is_empty() => value.to_owned(),
+        _ => return Err("XBA_SUPABASE_ANON_KEY must be set to a non-empty value".to_owned()),
+    };
+    let session_ttl_hours =
+        optional_parse("XBA_SESSION_TTL_HOURS", get("XBA_SESSION_TTL_HOURS"), 168)?;
+    let login_rate_limit_per_min = optional_parse(
+        "XBA_LOGIN_RATE_LIMIT_PER_MIN",
+        get("XBA_LOGIN_RATE_LIMIT_PER_MIN"),
+        10,
+    )?;
 
     Ok(Config {
         host,
@@ -98,6 +139,11 @@ pub fn config_from_pairs<'a>(
         static_dir,
         max_body_bytes,
         max_browser_sessions,
+        supabase_url,
+        supabase_service_key,
+        supabase_anon_key,
+        session_ttl_hours,
+        login_rate_limit_per_min,
     })
 }
 
@@ -230,6 +276,11 @@ mod tests {
             static_dir: static_dir.to_path_buf(),
             max_body_bytes: 1_048_576,
             max_browser_sessions: 4,
+            supabase_url: "http://supabase.test".into(),
+            supabase_service_key: "svc-key".into(),
+            supabase_anon_key: "anon-key".into(),
+            session_ttl_hours: 168,
+            login_rate_limit_per_min: 10,
         }
     }
 
@@ -332,7 +383,13 @@ mod tests {
 
     #[test]
     fn defaults_for_optional_vars() {
-        let cfg = config(&[("XBA_SECRET_KEY", Some("test-secret"))]).unwrap();
+        let cfg = config(&[
+            ("XBA_SECRET_KEY", Some("test-secret")),
+            ("XBA_SUPABASE_URL", Some("http://supabase.test")),
+            ("XBA_SUPABASE_SERVICE_ROLE_KEY", Some("svc-key")),
+            ("XBA_SUPABASE_ANON_KEY", Some("anon-key")),
+        ])
+        .unwrap();
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 8080);
         assert_eq!(cfg.db_path, PathBuf::from("./data/xba.db"));
@@ -352,6 +409,11 @@ mod tests {
             ("XBA_STATIC_DIR", Some("/srv/xba/ui")),
             ("XBA_MAX_BODY_BYTES", Some("2048")),
             ("XBA_MAX_BROWSER_SESSIONS", Some("8")),
+            ("XBA_SUPABASE_URL", Some("http://supabase.test")),
+            ("XBA_SUPABASE_SERVICE_ROLE_KEY", Some("svc-key")),
+            ("XBA_SUPABASE_ANON_KEY", Some("anon-key")),
+            ("XBA_SESSION_TTL_HOURS", Some("24")),
+            ("XBA_LOGIN_RATE_LIMIT_PER_MIN", Some("30")),
         ])
         .unwrap();
         assert_eq!(cfg.host, "0.0.0.0");
@@ -361,6 +423,11 @@ mod tests {
         assert_eq!(cfg.max_body_bytes, 2048);
         assert_eq!(cfg.max_browser_sessions, 8);
         assert_eq!(cfg.secret_key, "s3cret");
+        assert_eq!(cfg.supabase_url, "http://supabase.test");
+        assert_eq!(cfg.supabase_service_key, "svc-key");
+        assert_eq!(cfg.supabase_anon_key, "anon-key");
+        assert_eq!(cfg.session_ttl_hours, 24);
+        assert_eq!(cfg.login_rate_limit_per_min, 30);
     }
 
     #[test]
@@ -405,11 +472,79 @@ mod tests {
 
     #[test]
     fn debug_output_never_includes_secret_key() {
-        let cfg = config(&[("XBA_SECRET_KEY", Some("super-secret-value"))]).unwrap();
+        let cfg = config(&[
+            ("XBA_SECRET_KEY", Some("super-secret-value")),
+            ("XBA_SUPABASE_URL", Some("http://supabase.test")),
+            ("XBA_SUPABASE_SERVICE_ROLE_KEY", Some("svc-key")),
+            ("XBA_SUPABASE_ANON_KEY", Some("anon-key")),
+        ])
+        .unwrap();
         let rendered = format!("{cfg:?}");
         assert!(
             !rendered.contains("super-secret-value"),
             "secret leaked in Debug output: {rendered}"
+        );
+    }
+
+    #[test]
+    fn config_requires_supabase_vars() {
+        let err = config(&[("XBA_SECRET_KEY", Some("s"))]).unwrap_err();
+        assert!(err.contains("XBA_SUPABASE_URL"), "error: {err}");
+        let err = config(&[
+            ("XBA_SECRET_KEY", Some("s")),
+            ("XBA_SUPABASE_URL", Some("http://supabase.test")),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("XBA_SUPABASE_SERVICE_ROLE_KEY"),
+            "error: {err}"
+        );
+        let err = config(&[
+            ("XBA_SECRET_KEY", Some("s")),
+            ("XBA_SUPABASE_URL", Some("http://supabase.test")),
+            ("XBA_SUPABASE_SERVICE_ROLE_KEY", Some("svc-key")),
+        ])
+        .unwrap_err();
+        assert!(err.contains("XBA_SUPABASE_ANON_KEY"), "error: {err}");
+        // The Supabase vars are required non-empty, like XBA_SECRET_KEY.
+        let err = config(&[
+            ("XBA_SECRET_KEY", Some("s")),
+            ("XBA_SUPABASE_URL", Some("")),
+        ])
+        .unwrap_err();
+        assert!(err.contains("XBA_SUPABASE_URL"), "error: {err}");
+    }
+
+    #[test]
+    fn config_session_defaults() {
+        let cfg = config(&[
+            ("XBA_SECRET_KEY", Some("s")),
+            ("XBA_SUPABASE_URL", Some("http://supabase.test")),
+            ("XBA_SUPABASE_SERVICE_ROLE_KEY", Some("svc-key")),
+            ("XBA_SUPABASE_ANON_KEY", Some("anon-key")),
+        ])
+        .unwrap();
+        assert_eq!(cfg.session_ttl_hours, 168);
+        assert_eq!(cfg.login_rate_limit_per_min, 10);
+    }
+
+    #[test]
+    fn config_debug_redacts_supabase_service_key() {
+        let cfg = config(&[
+            ("XBA_SECRET_KEY", Some("s")),
+            ("XBA_SUPABASE_URL", Some("http://supabase.test")),
+            ("XBA_SUPABASE_SERVICE_ROLE_KEY", Some("svc-key-value")),
+            ("XBA_SUPABASE_ANON_KEY", Some("anon-key")),
+        ])
+        .unwrap();
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains(&cfg.supabase_service_key),
+            "service key leaked in Debug output: {rendered}"
+        );
+        assert!(
+            rendered.contains("[redacted]"),
+            "redaction marker missing in Debug output: {rendered}"
         );
     }
 }
