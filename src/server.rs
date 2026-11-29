@@ -4,6 +4,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use axum::extract::DefaultBodyLimit;
+use axum::routing::get;
+use axum::{Json, Router};
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
+use tracing::Level;
+
 /// Server configuration, read from `XBA_*` environment variables (PRD
 /// section 14). No config files; missing optional variables take defaults,
 /// `XBA_SECRET_KEY` is required and must be non-empty.
@@ -106,9 +113,109 @@ fn optional_parse<T: std::str::FromStr>(
     }
 }
 
+/// Router: `GET /health` plus the built frontend served from
+/// `config.static_dir`, falling back to `index.html` for SPA routes.
+/// Request lines are logged at INFO (method, path, status, duration);
+/// bodies and headers are never logged (PRD section 12).
+pub fn build_router(config: &Config) -> Router {
+    let static_dir = config.static_dir.clone();
+    let index_file = static_dir.join("index.html");
+    Router::new()
+        .route("/health", get(health))
+        .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index_file)))
+        .layer(DefaultBodyLimit::max(config.max_body_bytes))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                .on_request(DefaultOnRequest::new().level(Level::INFO))
+                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+        )
+}
+
+#[derive(serde::Serialize)]
+struct HealthStatus {
+    status: String,
+    version: String,
+}
+
+async fn health() -> Json<HealthStatus> {
+    Json(HealthStatus {
+        status: "ok".to_owned(),
+        version: crate::VERSION.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
     use std::path::PathBuf;
+    use tower::ServiceExt;
+
+    fn test_config(static_dir: &std::path::Path) -> super::Config {
+        super::Config {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            db_path: std::path::PathBuf::from("./data/xba.db"),
+            secret_key: "test-secret".into(),
+            static_dir: static_dir.to_path_buf(),
+            max_body_bytes: 1_048_576,
+            max_browser_sessions: 4,
+        }
+    }
+
+    fn temp_static_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xba-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<html>xba-test</html>").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn health_route_returns_200_with_status_and_version() {
+        let router = super::build_router(&test_config(std::path::Path::new("/nonexistent")));
+        let res = router
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["version"], crate::VERSION);
+    }
+
+    #[tokio::test]
+    async fn unknown_path_falls_back_to_index_html() {
+        let dir = temp_static_dir();
+        let router = super::build_router(&test_config(&dir));
+        for uri in ["/", "/some/spa/route"] {
+            let res = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "uri: {uri}");
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), b"<html>xba-test</html>", "uri: {uri}");
+        }
+    }
 
     fn config(vars: &[(&str, Option<&str>)]) -> Result<super::Config, String> {
         super::config_from_pairs(vars.iter().copied())
