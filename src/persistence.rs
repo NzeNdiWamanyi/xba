@@ -1,6 +1,7 @@
-//! SQLite persistence — schema migrations for the six PRD section 10 tables
-//! (users, browser_sessions, tasks, task_events, providers, models).
-//! Credentials are referenced, never stored raw (PRD section 12).
+//! SQLite persistence — schema migrations for the PRD section 10 tables
+//! (users, browser_sessions, tasks, task_events, providers, models) and the
+//! Telegram auth `sessions` table (issue #5). Credentials are referenced,
+//! never stored raw (PRD section 12).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -65,6 +66,31 @@ const MIGRATIONS: &[&str] = &[
         enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
         UNIQUE (provider_id, model_identifier)
     );",
+    // 002: Telegram auth (issue #5). SQLite cannot drop a column constraint,
+    // so users is rebuilt — email becomes nullable (Telegram identities have
+    // no email) and Telegram identity columns are added — and sessions stores
+    // issued login sessions keyed by their token hash.
+    "CREATE TABLE users_new (
+        id                INTEGER PRIMARY KEY,
+        email             TEXT,
+        password_hash     TEXT,
+        telegram_user_id  INTEGER UNIQUE,
+        telegram_username TEXT,
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    INSERT INTO users_new (id, email, password_hash, created_at)
+        SELECT id, email, password_hash, created_at FROM users;
+    DROP TABLE users;
+    ALTER TABLE users_new RENAME TO users;
+    CREATE TABLE sessions (
+        id                TEXT PRIMARY KEY,
+        user_id           INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        device_token_hash TEXT,
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        expires_at        TEXT NOT NULL
+    );
+    CREATE INDEX idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX idx_sessions_expires_at ON sessions(expires_at);",
 ];
 
 /// Handle to the SQLite database: one mutex-guarded connection (rusqlite
@@ -192,13 +218,14 @@ mod tests {
     fn fresh_db_migrates_to_full_schema() {
         let dir = temp_dir("fresh");
         let db = Db::open(&dir.join("xba.db")).unwrap();
-        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 2);
         assert_eq!(
             table_names(&db),
             [
                 "browser_sessions",
                 "models",
                 "providers",
+                "sessions",
                 "task_events",
                 "tasks",
                 "users"
@@ -212,7 +239,17 @@ mod tests {
         let db = Db::open(&dir.join("xba.db")).unwrap();
         db.migrate().unwrap();
         let expected: &[(&str, &[&str])] = &[
-            ("users", &["id", "email", "password_hash", "created_at"]),
+            (
+                "users",
+                &[
+                    "id",
+                    "email",
+                    "password_hash",
+                    "telegram_user_id",
+                    "telegram_username",
+                    "created_at",
+                ],
+            ),
             (
                 "browser_sessions",
                 &[
@@ -266,6 +303,16 @@ mod tests {
                     "enabled",
                 ],
             ),
+            (
+                "sessions",
+                &[
+                    "id",
+                    "user_id",
+                    "device_token_hash",
+                    "created_at",
+                    "expires_at",
+                ],
+            ),
         ];
         for (table, columns) in expected {
             let names = column_names(&db, table);
@@ -275,17 +322,61 @@ mod tests {
     }
 
     #[test]
+    fn users_email_is_nullable_after_migration_002() {
+        // INSERT INTO users (password_hash) VALUES (NULL) succeeds (no email,
+        // no telegram id yet) and PRAGMA table_info(users) row for email shows
+        // notnull == 0
+        let dir = temp_dir("email-nullable");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        db.migrate().unwrap();
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        conn.execute("INSERT INTO users (password_hash) VALUES (NULL)", [])
+            .unwrap();
+        let notnull: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('users') WHERE name = 'email'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(notnull, 0);
+    }
+
+    #[test]
+    fn sessions_cascade_delete_with_user() {
+        // insert user + session, DELETE the user, sessions row count == 0
+        let dir = temp_dir("cascade");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        db.migrate().unwrap();
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, expires_at)
+             VALUES ('sess-1', 1, '2027-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM users WHERE id = 1", []).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn migrate_is_idempotent() {
         let dir = temp_dir("idempotent");
         let db = Db::open(&dir.join("xba.db")).unwrap();
-        assert_eq!(db.migrate().unwrap(), 1);
-        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 2);
+        assert_eq!(db.migrate().unwrap(), 2);
         assert_eq!(
             table_names(&db),
             [
                 "browser_sessions",
                 "models",
                 "providers",
+                "sessions",
                 "task_events",
                 "tasks",
                 "users"
@@ -299,7 +390,7 @@ mod tests {
         let path = dir.join("xba.db");
         std::fs::write(&path, b"").unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 2);
         assert!(table_names(&db).iter().any(|name| name == "users"));
     }
 
@@ -345,6 +436,6 @@ mod tests {
     #[test]
     fn in_memory_db_migrates() {
         let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 2);
     }
 }

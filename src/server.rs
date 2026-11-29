@@ -357,10 +357,10 @@ mod tests {
         let mut cfg = test_config(std::path::Path::new("/nonexistent"));
         cfg.db_path = dir.join("xba.db");
         let (db, schema_version) = super::init_db(&cfg).unwrap();
-        assert_eq!(schema_version, 1);
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(schema_version, 2);
+        assert_eq!(db.schema_version().unwrap(), 2);
         let reopened = crate::persistence::Db::open(&cfg.db_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 1);
+        assert_eq!(reopened.schema_version().unwrap(), 2);
     }
 
     #[test]
