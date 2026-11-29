@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::ffi::{Error as FfiError, SQLITE_CANTOPEN};
+use rusqlite::ffi::{Error as FfiError, SQLITE_CANTOPEN, SQLITE_CONSTRAINT};
 use rusqlite::Error as SqliteError;
 
 /// Ordered schema migrations; `MIGRATIONS[n]` upgrades schema version n to
@@ -133,23 +133,29 @@ impl Db {
     /// Apply every migration after the current `PRAGMA user_version`; each
     /// migration runs in its own transaction with the version bump inside
     /// it, so an interrupted run leaves either the old or the new version,
-    /// never partial DDL. Re-running when everything is applied is a no-op.
-    /// Returns the resulting schema version.
+    /// never partial DDL. Foreign key enforcement is disabled for the run —
+    /// rebuilding a table means dropping the old one, and an enforced DROP
+    /// performs an implicit DELETE whose ON DELETE CASCADE actions would
+    /// wipe dependent rows (sqlite.org/lang_altertable.html, item 1) — and
+    /// `foreign_key_check` must come back clean before enforcement is
+    /// restored. Re-running when everything is applied is a no-op. Returns
+    /// the resulting schema version.
     pub fn migrate(&self) -> rusqlite::Result<i64> {
         let mut conn = self.0.lock().expect("persistence mutex poisoned");
         let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        for (index, sql) in MIGRATIONS
-            .iter()
-            .enumerate()
-            .skip(current.max(0).min(MIGRATIONS.len() as i64) as usize)
-        {
-            let version = (index + 1) as i64;
-            let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", version)?;
-            tx.commit()?;
+        let start = current.max(0).min(MIGRATIONS.len() as i64) as usize;
+        if start == MIGRATIONS.len() {
+            return Ok(MIGRATIONS.len() as i64);
         }
-        Ok(MIGRATIONS.len() as i64)
+        // The pragma is a no-op inside a transaction, so enforcement is
+        // toggled on the connection around the per-migration transactions.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let outcome = apply_migrations(&mut conn, start)
+            .and_then(|version| ensure_foreign_keys_hold(&conn).map(|()| version));
+        // Restore enforcement even after a failed migration: the connection
+        // serves all later database work.
+        enable_foreign_keys(&conn)?;
+        outcome
     }
 
     /// Current schema version (`PRAGMA user_version`).
@@ -165,9 +171,40 @@ fn enable_foreign_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")
 }
 
+/// Apply `MIGRATIONS[start..]` in order; each migration runs in its own
+/// transaction with the version bump inside it.
+fn apply_migrations(conn: &mut rusqlite::Connection, start: usize) -> rusqlite::Result<i64> {
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(start) {
+        let version = (index + 1) as i64;
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+    }
+    Ok(MIGRATIONS.len() as i64)
+}
+
+/// `PRAGMA foreign_key_check` yields one row per unresolved parent/child
+/// reference; run after migrations (which execute with enforcement off) so
+/// violations enabled by that window fail the run.
+fn ensure_foreign_keys_hold(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    match rows.next() {
+        Some(Ok(table)) => Err(SqliteError::SqliteFailure(
+            FfiError::new(SQLITE_CONSTRAINT),
+            Some(format!(
+                "foreign key violation in table {table} after migrations"
+            )),
+        )),
+        Some(Err(err)) => Err(err),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Db;
+    use super::{Db, MIGRATIONS};
     use std::path::PathBuf;
 
     /// Temp directory for test databases, following the repo idiom in
@@ -362,6 +399,59 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn rebuild_migration_preserves_child_rows() {
+        // Regression: with foreign keys enforced, migration 002's
+        // `DROP TABLE users` performed an implicit DELETE FROM whose
+        // ON DELETE CASCADE actions wiped dependent rows. Migrations must run
+        // with enforcement off and leave `foreign_key_check` clean.
+        let dir = temp_dir("rebuild");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        {
+            let conn = db.0.lock().expect("persistence mutex poisoned");
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (user_id, instruction, status) VALUES (1, 'do thing', 'new')",
+                [],
+            )
+            .unwrap();
+        }
+        db.migrate().unwrap();
+        assert_eq!(
+            column_names(&db, "users"),
+            [
+                "id",
+                "email",
+                "password_hash",
+                "telegram_user_id",
+                "telegram_username",
+                "created_at"
+            ]
+        );
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        let users: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(users, 1);
+        let tasks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tasks, 1);
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        let violations = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .count();
+        assert_eq!(violations, 0);
     }
 
     #[test]
