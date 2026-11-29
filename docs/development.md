@@ -1,7 +1,8 @@
 # Development
 
 Setup and commands for working on XBA from a clean clone. CI
-(`.github/workflows/ci.yml`) runs exactly the commands listed here.
+(`.github/workflows/ci.yml`) runs exactly the build/check commands listed
+here; the run commands are for local use.
 
 ## Prerequisites
 
@@ -20,6 +21,7 @@ cargo fmt --check --all    # formatting check (rustfmt)
 cargo build --release      # release build
 cargo clippy -- -D warnings  # lints; note the `--` separator (required by
                            # current clippy versions)
+cargo run                  # run the placeholder binary (prints XBA 0.1.0)
 ```
 
 ## Frontend (`frontend/`)
@@ -31,6 +33,7 @@ npm ci          # reproducible install from package-lock.json (what CI runs);
 npm test        # vitest run (single pass, no watch)
 npx tsc -b      # typecheck (also part of npm run build)
 npm run build   # tsc -b && vite build -> dist/
+npm run dev     # vite dev server with HMR (http://localhost:5173)
 ```
 
 ## Repo layout
