@@ -13,9 +13,10 @@ use rand::RngCore;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Request, State};
 use axum::http::header::COOKIE;
-use axum::http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,37 @@ struct ErrorDetail {
 /// `status` + `{"detail": ...}` — the shape of every auth rejection.
 fn error_response(status: StatusCode, detail: &'static str) -> Response {
     (status, Json(ErrorDetail { detail })).into_response()
+}
+
+/// Double-submit CSRF guard for state-changing routes. The initial device
+/// token exchange is exempt because it is the proof used to establish the
+/// session; all other POST, PATCH and DELETE requests must mirror the CSRF
+/// cookie in the `x-csrf-token` header.
+pub async fn csrf_middleware(
+    State(_app): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let method = request.method();
+    let path = request.uri().path();
+    let is_login_exchange = method == Method::POST && path == "/auth/session";
+    let changes_state = matches!(*method, Method::POST | Method::PATCH | Method::DELETE);
+    if !changes_state || is_login_exchange {
+        return next.run(request).await;
+    }
+
+    let cookie_token = cookie_value(request.headers(), CSRF_COOKIE);
+    let header_token = request
+        .headers()
+        .get(CSRF_HEADER)
+        .and_then(|value| value.to_str().ok());
+    if matches!((cookie_token.as_deref(), header_token), (Some(cookie), Some(header)) if cookie == header)
+    {
+        return next.run(request).await;
+    }
+
+    tracing::debug!(method = %method, path, "request rejected: CSRF validation failed");
+    error_response(StatusCode::FORBIDDEN, "csrf validation failed")
 }
 
 /// First value of cookie `name` across all `Cookie` headers, or `None`.

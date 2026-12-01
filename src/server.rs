@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
+use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use tower_http::services::{ServeDir, ServeFile};
@@ -194,6 +195,10 @@ pub fn build_router(app: &AppState) -> Router {
         )
         .route("/api/auth/config", get(crate::auth::auth_config))
         .route("/api/me", get(crate::auth::get_api_me))
+        .route_layer(from_fn_with_state(
+            app.clone(),
+            crate::auth::csrf_middleware,
+        ))
         .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index_file)))
         .layer(DefaultBodyLimit::max(app.config.max_body_bytes))
         .layer(
@@ -617,7 +622,15 @@ mod tests {
                 Request::builder()
                     .method("DELETE")
                     .uri("/auth/session")
-                    .header("cookie", format!("{}={token}", auth::SESSION_COOKIE))
+                    .header(
+                        "cookie",
+                        format!(
+                            "{}={token}; {}=logout-csrf",
+                            auth::SESSION_COOKIE,
+                            auth::CSRF_COOKIE
+                        ),
+                    )
+                    .header(auth::CSRF_HEADER, "logout-csrf")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -661,6 +674,8 @@ mod tests {
                 Request::builder()
                     .method("DELETE")
                     .uri("/auth/session")
+                    .header("cookie", format!("{}=csrf-required", auth::CSRF_COOKIE))
+                    .header(auth::CSRF_HEADER, "csrf-required")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -682,7 +697,15 @@ mod tests {
                 Request::builder()
                     .method("DELETE")
                     .uri("/auth/session")
-                    .header("cookie", format!("{}={token}", auth::SESSION_COOKIE))
+                    .header(
+                        "cookie",
+                        format!(
+                            "{}={token}; {}=logout-csrf",
+                            auth::SESSION_COOKIE,
+                            auth::CSRF_COOKIE
+                        ),
+                    )
+                    .header(auth::CSRF_HEADER, "logout-csrf")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -691,6 +714,131 @@ mod tests {
 
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
         assert!(auth::valid_session(&app.db, &token).is_none());
+    }
+
+    #[tokio::test]
+    async fn csrf_rejects_missing_and_mismatched_header() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let user_id = auth::upsert_telegram_user(&app.db, 93, "csrf-user").unwrap();
+        let token = auth::create_session(&app.db, user_id, "device-hash", 168).unwrap();
+        let router = super::build_router(&app);
+        let cookie = format!(
+            "{}={token}; {}=expected-csrf",
+            auth::SESSION_COOKIE,
+            auth::CSRF_COOKIE
+        );
+
+        let missing = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/auth/session")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+
+        let mismatched = router
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/auth/session")
+                    .header("cookie", cookie)
+                    .header(auth::CSRF_HEADER, "wrong-csrf")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatched.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn csrf_accepts_matching_header() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let user_id = auth::upsert_telegram_user(&app.db, 94, "csrf-user").unwrap();
+        let token = auth::create_session(&app.db, user_id, "device-hash", 168).unwrap();
+        let res = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/auth/session")
+                    .header(
+                        "cookie",
+                        format!(
+                            "{}={token}; {}=matching-csrf",
+                            auth::SESSION_COOKIE,
+                            auth::CSRF_COOKIE
+                        ),
+                    )
+                    .header(auth::CSRF_HEADER, "matching-csrf")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn csrf_exempts_post_auth_session() {
+        let (stub_url, _stub) = spawn_stub().await;
+        let supabase = SupabaseClient::new(&stub_url, SERVICE_KEY).unwrap();
+        let app = test_state_with_supabase(std::path::Path::new("/nonexistent"), supabase);
+        let res = super::build_router(&app)
+            .oneshot(post_login(
+                &serde_json::json!({ "device_token": "unknown" }),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn dummy_state_change() -> StatusCode {
+        StatusCode::OK
+    }
+
+    #[tokio::test]
+    async fn csrf_middleware_default_denies_any_state_change() {
+        use axum::middleware::from_fn_with_state;
+        use axum::routing::post;
+        use axum::Router;
+
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let router = Router::new()
+            .route(
+                "/mutate",
+                post(dummy_state_change)
+                    .patch(dummy_state_change)
+                    .delete(dummy_state_change),
+            )
+            .layer(from_fn_with_state(app.clone(), auth::csrf_middleware))
+            .with_state(app);
+
+        for method in ["POST", "PATCH", "DELETE"] {
+            let res = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/mutate")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "{method} was not denied"
+            );
+        }
     }
 
     fn temp_db_dir(tag: &str) -> std::path::PathBuf {
