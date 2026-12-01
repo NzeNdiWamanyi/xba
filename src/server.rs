@@ -260,12 +260,15 @@ pub async fn run(config: Config) -> std::io::Result<()> {
         config,
         db: Arc::new(db),
         supabase,
-        limiter: Arc::new(crate::auth::LoginLimiter),
+        limiter: Arc::new(crate::auth::LoginLimiter::default()),
     };
     let router = build_router(&app);
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
 }
 
 async fn shutdown_signal() {
@@ -318,7 +321,7 @@ mod tests {
             config: test_config(static_dir),
             db: std::sync::Arc::new(db),
             supabase,
-            limiter: std::sync::Arc::new(auth::LoginLimiter),
+            limiter: std::sync::Arc::new(auth::LoginLimiter::default()),
         }
     }
 
@@ -838,6 +841,33 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "{method} was not denied"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_enforced_without_connect_info() {
+        let mut app = test_state(std::path::Path::new("/nonexistent"));
+        app.config.login_rate_limit_per_min = 2;
+        let router = super::build_router(&app);
+
+        for attempt in 1..=3 {
+            let response = router
+                .clone()
+                .oneshot(post_login(
+                    &serde_json::json!({ "device_token": "unknown" }),
+                ))
+                .await
+                .unwrap();
+            if attempt < 3 {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            } else {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(response.headers().get("retry-after").unwrap(), "60");
+                assert_eq!(
+                    body_json(response).await,
+                    serde_json::json!({ "detail": "too many login attempts" })
+                );
+            }
         }
     }
 

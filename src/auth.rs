@@ -7,19 +7,25 @@
 //! thread. Rejection responses are logged at debug level; token values never
 //! appear in logs.
 
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use chrono::Duration;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::header::COOKIE;
 use axum::http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 
 use crate::persistence::Db;
 use crate::supabase::SupabaseError;
@@ -162,10 +168,61 @@ pub fn delete_session(db: &Db, raw_token: &str) -> rusqlite::Result<()> {
 
 /// Fixed-window per-IP login rate limiter for `POST /auth/session` (issue
 /// #5). One instance lives in [`AppState`] so every login request shares the
-/// same counters; the windowing logic and its route wiring arrive with the
-/// login rate-limiting milestone.
+/// same counters.
 #[derive(Debug, Default)]
-pub struct LoginLimiter;
+pub struct LoginLimiter {
+    attempts: Mutex<HashMap<String, (u64, u32)>>,
+}
+
+/// Optional client address, read directly from Axum's connection-info
+/// extension so requests without one remain valid and use the shared
+/// fallback rate-limit bucket.
+pub(crate) struct MaybeConnectInfo(Option<SocketAddr>);
+
+impl FromRequestParts<AppState> for MaybeConnectInfo {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(address)| *address),
+        ))
+    }
+}
+
+impl LoginLimiter {
+    /// Returns true when this request is within the current 60-second window.
+    pub fn check(&self, key: &str, limit_per_min: u32) -> bool {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.check_with_now(key, limit_per_min, now_unix)
+    }
+
+    /// Deterministic form of [`Self::check`] for tests; `now_unix` is seconds
+    /// since the Unix epoch and is divided into 60-second windows.
+    pub fn check_with_now(&self, key: &str, limit_per_min: u32, now_unix: u64) -> bool {
+        let window = now_unix / 60;
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.retain(|_, (entry_window, _)| *entry_window == window);
+        let (entry_window, count) = attempts.entry(key.to_owned()).or_insert((window, 0));
+        if *entry_window != window {
+            *entry_window = window;
+            *count = 0;
+        }
+        if *count >= limit_per_min {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
 
 /// State threaded through every handler and extractor (issue #5). Cloning is
 /// cheap: the SQLite store is one mutex-guarded connection behind an `Arc`,
@@ -319,9 +376,25 @@ struct LoginResponse {
 /// browser as cookies. The device heartbeat (`touch_device`) runs
 /// best-effort in the background.
 pub(crate) async fn post_auth_session(
+    MaybeConnectInfo(peer): MaybeConnectInfo,
     State(app): State<AppState>,
     Json(request): Json<LoginRequest>,
 ) -> Response {
+    let rate_limit_key = peer
+        .map(|address| address.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    if !app
+        .limiter
+        .check(&rate_limit_key, app.config.login_rate_limit_per_min)
+    {
+        tracing::debug!("login rejected: request rate limit exceeded");
+        let mut response = error_response(StatusCode::TOO_MANY_REQUESTS, "too many login attempts");
+        response
+            .headers_mut()
+            .insert("retry-after", HeaderValue::from_static("60"));
+        return response;
+    }
+
     let device_token_hash = hash_token(&request.device_token);
     let device = match app.supabase.find_active_device(&device_token_hash).await {
         Ok(Some(device)) => device,
@@ -579,5 +652,21 @@ mod tests {
     fn unknown_token_returns_none() {
         let db = test_db();
         assert!(valid_session(&db, "not-a-real-token").is_none());
+    }
+
+    #[test]
+    fn login_limiter_caps_within_window() {
+        let limiter = LoginLimiter::default();
+        assert!(limiter.check_with_now("192.0.2.1", 2, 120));
+        assert!(limiter.check_with_now("192.0.2.1", 2, 120));
+        assert!(!limiter.check_with_now("192.0.2.1", 2, 120));
+    }
+
+    #[test]
+    fn login_rate_limit_allows_after_window() {
+        let limiter = LoginLimiter::default();
+        assert!(limiter.check_with_now("192.0.2.2", 1, 120));
+        assert!(!limiter.check_with_now("192.0.2.2", 1, 179));
+        assert!(limiter.check_with_now("192.0.2.2", 1, 180));
     }
 }
