@@ -37,6 +37,37 @@ XBA_SECRET_KEY=dev-only-secret cargo run   # run the Axum server (defaults
 | `XBA_STATIC_DIR` | `./frontend/dist` | Directory of the built frontend served at `/` |
 | `XBA_MAX_BODY_BYTES` | `1048576` | Request body size limit |
 | `XBA_MAX_BROWSER_SESSIONS` | `4` | Concurrent browser session cap (unused until the sessions milestone) |
+| `XBA_SUPABASE_URL` | — | **Required**; Supabase project URL used by the Telegram login flow |
+| `XBA_SUPABASE_SERVICE_ROLE_KEY` | — | **Required secret**; server-side device token validation |
+| `XBA_SUPABASE_ANON_KEY` | — | **Required**; public key served to the login UI |
+| `XBA_SESSION_TTL_HOURS` | `168` | Application session lifetime |
+| `XBA_LOGIN_RATE_LIMIT_PER_MIN` | `10` | Per-IP login exchange limit |
+
+### Telegram authentication setup
+
+1. Create a Telegram bot with BotFather and note its username and bot token.
+2. Link the Supabase project, apply the schema and deploy the functions:
+
+   ```sh
+   supabase link --project-ref <project-ref>
+   supabase db push
+   supabase secrets set TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" TELEGRAM_BOT_USERNAME="$TELEGRAM_BOT_USERNAME" TELEGRAM_WEBHOOK_SECRET="$TELEGRAM_WEBHOOK_SECRET"
+   supabase functions deploy login-start
+   supabase functions deploy login-poll
+   supabase functions deploy telegram-webhook
+   ```
+
+3. Configure Telegram's webhook for the deployed function and use the same secret as `TELEGRAM_WEBHOOK_SECRET`:
+
+   ```sh
+   curl --fail-with-body --request POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook" \
+     --data-urlencode "url=https://${SUPABASE_PROJECT_REF}.supabase.co/functions/v1/telegram-webhook" \
+     --data-urlencode "secret_token=${TELEGRAM_WEBHOOK_SECRET}"
+   ```
+
+   Seed the `allowed_users` table with the owner's numeric Telegram user ID; accounts outside that allowlist cannot sign in. Store the token and secret in a secure environment or secret manager rather than committing them or placing literal values in shell history.
+4. Set `XBA_SUPABASE_URL`, `XBA_SUPABASE_SERVICE_ROLE_KEY`, and `XBA_SUPABASE_ANON_KEY` in the server environment. Keep the service role key and bot token out of source control and logs.
+5. Build the UI with `cd frontend && npm run build`, then run the server with the required `XBA_*` settings. For local end-to-end login use a browser on the same machine at `http://localhost`; cookies are marked `Secure`, so use HTTPS when testing from other origins or browsers that reject Secure cookies on localhost.
 
 ## Persistence
 
