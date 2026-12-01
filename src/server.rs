@@ -195,6 +195,10 @@ pub fn build_router(app: &AppState) -> Router {
         )
         .route("/api/auth/config", get(crate::auth::auth_config))
         .route("/api/me", get(crate::auth::get_api_me))
+        .route(
+            "/api/browser-sessions",
+            get(crate::auth::get_api_browser_sessions),
+        )
         .route_layer(from_fn_with_state(
             app.clone(),
             crate::auth::csrf_middleware,
@@ -869,6 +873,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn browser_sessions_requires_auth() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let res = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/browser-sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn browser_sessions_returns_only_caller_rows() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let alice_id = auth::upsert_telegram_user(&app.db, 101, "alice").unwrap();
+        let bob_id = auth::upsert_telegram_user(&app.db, 102, "bob").unwrap();
+        app.db
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO browser_sessions (user_id, status, display_name)
+                     VALUES (?1, 'ready', 'Alice One'), (?1, 'running', 'Alice Two'),
+                            (?2, 'ready', 'Bob One')",
+                    rusqlite::params![alice_id, bob_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let alice_token = auth::create_session(&app.db, alice_id, "alice-device", 168).unwrap();
+        let bob_token = auth::create_session(&app.db, bob_id, "bob-device", 168).unwrap();
+        let router = super::build_router(&app);
+
+        let alice_response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/browser-sessions")
+                    .header("cookie", format!("{}={alice_token}", auth::SESSION_COOKIE))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_response.status(), StatusCode::OK);
+        let alice_rows = body_json(alice_response).await;
+        assert_eq!(alice_rows.as_array().unwrap().len(), 2);
+        assert_eq!(alice_rows[0]["id"], 1);
+        assert_eq!(alice_rows[0]["display_name"], "Alice One");
+        assert_eq!(alice_rows[0]["status"], "ready");
+        assert!(!alice_rows[0]["created_at"].as_str().unwrap().is_empty());
+        assert_eq!(alice_rows[1]["id"], 2);
+        assert_eq!(alice_rows[1]["display_name"], "Alice Two");
+        assert_eq!(alice_rows[1]["status"], "running");
+        assert!(!alice_rows[1]["created_at"].as_str().unwrap().is_empty());
+
+        let bob_response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/browser-sessions")
+                    .header("cookie", format!("{}={bob_token}", auth::SESSION_COOKIE))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_response.status(), StatusCode::OK);
+        let bob_rows = body_json(bob_response).await;
+        assert_eq!(bob_rows.as_array().unwrap().len(), 1);
+        assert_eq!(bob_rows[0]["id"], 3);
+        assert_eq!(bob_rows[0]["display_name"], "Bob One");
+        assert_eq!(bob_rows[0]["status"], "ready");
+        assert!(!bob_rows[0]["created_at"].as_str().unwrap().is_empty());
     }
 
     fn temp_db_dir(tag: &str) -> std::path::PathBuf {

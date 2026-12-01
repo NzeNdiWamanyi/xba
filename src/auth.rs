@@ -492,6 +492,49 @@ pub(crate) async fn get_api_me(user: AuthUser) -> Response {
     .into_response()
 }
 
+/// Browser session fields exposed by the ownership route.
+#[derive(Serialize)]
+struct BrowserSessionResponse {
+    id: i64,
+    display_name: String,
+    status: String,
+    created_at: String,
+}
+
+/// `GET /api/browser-sessions` — returns only rows owned by the authenticated
+/// local user. This is the ownership boundary for browser session data.
+pub(crate) async fn get_api_browser_sessions(
+    State(app): State<AppState>,
+    user: AuthUser,
+) -> Response {
+    let rows = app.db.with_connection(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT id, display_name, status, created_at
+             FROM browser_sessions WHERE user_id = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map([user.user_id], |row| {
+            Ok(BrowserSessionResponse {
+                id: row.get(0)?,
+                display_name: row.get(1)?,
+                status: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    });
+
+    match rows {
+        Ok(rows) => Json(rows).into_response(),
+        Err(error) => {
+            tracing::error!(error = %error, "browser session lookup failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "browser session lookup failed",
+            )
+        }
+    }
+}
+
 /// `DELETE /auth/session` — deletes the caller's session and then revokes its
 /// device in Supabase. Device revocation is best-effort so an unavailable
 /// identity service cannot keep a user signed in locally.
