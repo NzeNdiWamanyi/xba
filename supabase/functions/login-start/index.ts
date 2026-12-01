@@ -15,10 +15,6 @@ function json(status: number, body: unknown): Response {
   });
 }
 
-async function ipHashOf(request: Request): Promise<string> {
-  return sha256Hex(clientIpFromHeaders(request.headers));
-}
-
 Deno.serve(async (request) => {
   if (request.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -29,9 +25,18 @@ Deno.serve(async (request) => {
 
   const bot = botUsername();
   if (!bot) return json(500, { detail: "login service unavailable" });
+
+  // The per-IP pending cap must never fall back to a shared bucket: one
+  // client could then hold every slot and lock all other sign-ins out.
+  const clientIp = clientIpFromHeaders(request.headers);
+  if (!clientIp) return json(503, { detail: "login service unavailable" });
+
   try {
     const client = serviceClient();
-    const requestId = await createLoginRequest(client, await ipHashOf(request));
+    const requestId = await createLoginRequest(
+      client,
+      await sha256Hex(clientIp),
+    );
     return json(200, {
       request_id: requestId,
       bot_username: bot,

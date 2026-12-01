@@ -43,6 +43,18 @@ XBA_SECRET_KEY=dev-only-secret cargo run   # run the Axum server (defaults
 | `XBA_SESSION_TTL_HOURS` | `168` | Application session lifetime |
 | `XBA_LOGIN_RATE_LIMIT_PER_MIN` | `10` | Per-IP login exchange limit |
 
+### Login rate limiting behind a reverse proxy
+
+`POST /auth/session` keys its in-memory login limit on the TCP peer address
+Axum sees (`ConnectInfo`). When TLS is terminated by a reverse proxy, that peer
+is the proxy, so every client shares one bucket and
+`XBA_LOGIN_RATE_LIMIT_PER_MIN` becomes a site-wide limit. XBA does not trust
+`X-Forwarded-For` for this key because no trusted-proxy allowlist is
+configured. Either give Axum the client address directly (terminate TLS in
+Axum, or use a proxy protocol integration that preserves it) or accept the
+site-wide limit for the proxy deployment; the Supabase `login-start` cap is
+still per client IP and remains the outer layer.
+
 ### Telegram authentication setup
 
 1. Create a Telegram bot with BotFather and note its username and bot token.

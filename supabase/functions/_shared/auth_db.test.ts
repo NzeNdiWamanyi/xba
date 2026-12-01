@@ -40,19 +40,42 @@ Deno.test("randomDeviceToken returns 32 random bytes as lowercase hex", () => {
   assertEquals(/^[0-9a-f]{64}$/.test(token), true);
 });
 
-Deno.test("clientIpFromHeaders trusts the platform client IP header", () => {
+Deno.test("clientIpFromHeaders prefers platform-set client IP headers", () => {
   assertEquals(
     clientIpFromHeaders(
       new Headers({
         "cf-connecting-ip": "203.0.113.8",
-        "x-forwarded-for": "spoofed",
+        "x-real-ip": "198.51.100.4",
+        "x-forwarded-for": "192.0.2.1",
       }),
     ),
     "203.0.113.8",
   );
   assertEquals(
-    clientIpFromHeaders(new Headers({ "x-forwarded-for": "spoofed" })),
-    "unknown",
+    clientIpFromHeaders(
+      new Headers({
+        "x-real-ip": "198.51.100.4",
+        "x-forwarded-for": "192.0.2.1",
+      }),
+    ),
+    "198.51.100.4",
+  );
+});
+
+Deno.test("clientIpFromHeaders uses the left-most forwarded hop", () => {
+  assertEquals(
+    clientIpFromHeaders(
+      new Headers({ "x-forwarded-for": "203.0.113.8, 10.0.0.1, 10.0.0.2" }),
+    ),
+    "203.0.113.8",
+  );
+});
+
+Deno.test("clientIpFromHeaders returns null when no address is present", () => {
+  assertEquals(clientIpFromHeaders(new Headers()), null);
+  assertEquals(
+    clientIpFromHeaders(new Headers({ "x-forwarded-for": " , " })),
+    null,
   );
 });
 

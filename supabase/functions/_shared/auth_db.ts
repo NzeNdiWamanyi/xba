@@ -23,8 +23,26 @@ export function botUsername(): string {
   return Deno.env.get("TELEGRAM_BOT_USERNAME") ?? "";
 }
 
-export function clientIpFromHeaders(headers: Headers): string {
-  return headers.get("cf-connecting-ip")?.trim() || "unknown";
+/**
+ * Resolves the caller's address for the per-IP pending-login cap.
+ *
+ * Supabase's hosted edge gateway may present the client address as
+ * `cf-connecting-ip` (Cloudflare) or `x-real-ip` (API gateway); a Supabase
+ * maintainer has also documented that `x-forwarded-for` carries the client
+ * address. Prefer the platform-set headers and only then the left-most
+ * `x-forwarded-for` hop.
+ *
+ * Returns `null` when no address is present so `login-start` can fail closed
+ * instead of collapsing every request into one shared rate-limit bucket.
+ */
+export function clientIpFromHeaders(headers: Headers): string | null {
+  for (const header of ["cf-connecting-ip", "x-real-ip"]) {
+    const value = headers.get(header)?.trim();
+    if (value) return value;
+  }
+  const forwarded = headers.get("x-forwarded-for");
+  const firstHop = forwarded?.split(",")[0]?.trim();
+  return firstHop || null;
 }
 
 export async function sha256Hex(input: string): Promise<string> {

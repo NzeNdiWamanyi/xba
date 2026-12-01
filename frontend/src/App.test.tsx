@@ -37,6 +37,34 @@ test("signs in after Telegram approves and can sign out", async () => {
   await waitFor(() => expect(screen.getByRole("button", { name: "Sign in with Telegram" })).toBeInTheDocument());
 });
 
+test("shows the denied message when Telegram rejects sign-in", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url === "/api/me") return new Response("{}", { status: 401 });
+    if (url === "/api/auth/config") return new Response(JSON.stringify({ supabase_url: "https://example.test", anon_key: "anon" }));
+    if (url.endsWith("/login-start")) return new Response(JSON.stringify({ request_id: "request-1", deep_link: "https://t.me/xba" }));
+    if (url.endsWith("/login-poll")) return new Response(JSON.stringify({ status: "denied" }));
+    return new Response("{}", { status: 200 });
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign in with Telegram" }));
+  expect(await screen.findByText("The sign-in request was denied.", {}, { timeout: 4_000 })).toBeInTheDocument();
+});
+
+test("shows the expired message when the login request times out server-side", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url === "/api/me") return new Response("{}", { status: 401 });
+    if (url === "/api/auth/config") return new Response(JSON.stringify({ supabase_url: "https://example.test", anon_key: "anon" }));
+    if (url.endsWith("/login-start")) return new Response(JSON.stringify({ request_id: "request-1", deep_link: "https://t.me/xba" }));
+    if (url.endsWith("/login-poll")) return new Response(JSON.stringify({ status: "expired" }), { status: 410 });
+    return new Response("{}", { status: 200 });
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign in with Telegram" }));
+  expect(await screen.findByText("The sign-in request expired. Try again.", {}, { timeout: 4_000 })).toBeInTheDocument();
+});
+
 test("shows an error when logout fails", async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
     if (init?.method === "DELETE") return new Response("{}", { status: 503 });

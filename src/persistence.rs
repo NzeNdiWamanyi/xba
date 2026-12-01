@@ -68,11 +68,13 @@ const MIGRATIONS: &[&str] = &[
     );",
     // 002: Telegram auth (issue #5). SQLite cannot drop a column constraint,
     // so users is rebuilt — email becomes nullable (Telegram identities have
-    // no email) and Telegram identity columns are added — and sessions stores
-    // issued login sessions keyed by their token hash.
+    // no email) but stays UNIQUE (PRD keeps email as a user identity field;
+    // SQLite permits multiple NULLs under a UNIQUE constraint) — and Telegram
+    // identity columns are added. Sessions stores issued login sessions keyed
+    // by their token hash.
     "CREATE TABLE users_new (
         id                INTEGER PRIMARY KEY,
-        email             TEXT,
+        email             TEXT UNIQUE,
         password_hash     TEXT,
         telegram_user_id  INTEGER UNIQUE,
         telegram_username TEXT,
@@ -391,6 +393,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(notnull, 0);
+    }
+
+    #[test]
+    fn users_email_stays_unique_after_migration_002() {
+        let dir = temp_dir("email-unique");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        db.migrate().unwrap();
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+            .unwrap();
+        // Telegram-only users have no email; several NULLs remain allowed.
+        conn.execute("INSERT INTO users (email) VALUES (NULL)", [])
+            .unwrap();
+        conn.execute("INSERT INTO users (email) VALUES (NULL)", [])
+            .unwrap();
+        assert!(
+            conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+                .is_err(),
+            "duplicate email must violate the UNIQUE constraint"
+        );
     }
 
     #[test]

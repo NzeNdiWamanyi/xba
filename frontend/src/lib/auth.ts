@@ -28,11 +28,16 @@ export async function startLogin(config: AuthConfig): Promise<LoginStart> {
 }
 
 export async function pollLogin(config: AuthConfig, requestId: string): Promise<LoginPoll> {
-  return readJson(await fetch(`${config.supabase_url}/functions/v1/login-poll`, {
+  const response = await fetch(`${config.supabase_url}/functions/v1/login-poll`, {
     method: "POST",
     headers: { apikey: config.anon_key, "Content-Type": "application/json" },
     body: JSON.stringify({ request_id: requestId }),
-  }));
+  });
+  // login-poll answers an expired or already-claimed request with 410 and a
+  // `{status:"expired"}` body; surface that as a poll outcome instead of
+  // letting `readJson` turn it into a generic failure.
+  if (response.status === 410) return { status: "expired" };
+  return readJson(response);
 }
 
 export async function createSession(deviceToken: string): Promise<void> {

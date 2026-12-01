@@ -1,7 +1,17 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { createSession, csrfHeader, fetchMe, logout } from "./auth";
+import { createSession, csrfHeader, fetchMe, logout, pollLogin } from "./auth";
 
 beforeEach(() => { vi.restoreAllMocks(); });
+
+test("pollLogin returns a denied outcome", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ status: "denied" })));
+  await expect(pollLogin({ supabase_url: "https://example.test", anon_key: "anon" }, "request-1")).resolves.toEqual({ status: "denied" });
+});
+
+test("pollLogin maps an expired request to the expired outcome", async () => {
+  vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ status: "expired" }), { status: 410 }));
+  await expect(pollLogin({ supabase_url: "https://example.test", anon_key: "anon" }, "request-1")).resolves.toEqual({ status: "expired" });
+});
 
 test("createSession posts the device token", async () => {
   const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}"));

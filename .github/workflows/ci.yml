@@ -35,3 +35,15 @@ jobs:
       - run: npm test
       - run: npx tsc -b
       - run: npm run build
+
+  deno:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: supabase/functions
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - run: deno test --allow-env
