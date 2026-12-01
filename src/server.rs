@@ -188,7 +188,10 @@ pub fn build_router(app: &AppState) -> Router {
     let index_file = static_dir.join("index.html");
     Router::new()
         .route("/health", get(health))
-        .route("/auth/session", post(crate::auth::post_auth_session))
+        .route(
+            "/auth/session",
+            post(crate::auth::post_auth_session).delete(crate::auth::delete_auth_session),
+        )
         .route("/api/auth/config", get(crate::auth::auth_config))
         .route("/api/me", get(crate::auth::get_api_me))
         .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index_file)))
@@ -601,6 +604,93 @@ mod tests {
                 "anon_key": "anon-key"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn delete_auth_session_deletes_row_and_clears_cookies() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let user_id = auth::upsert_telegram_user(&app.db, 91, "logout-user").unwrap();
+        let token = auth::create_session(&app.db, user_id, "device-hash", 168).unwrap();
+
+        let res = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/auth/session")
+                    .header("cookie", format!("{}={token}", auth::SESSION_COOKIE))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(auth::valid_session(&app.db, &token).is_none());
+        let cookies: Vec<_> = res
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            cookies.len(),
+            2,
+            "both cookies must be expired: {cookies:?}"
+        );
+        for name in [auth::SESSION_COOKIE, auth::CSRF_COOKIE] {
+            let cookie = cookies
+                .iter()
+                .find(|cookie| cookie.starts_with(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("missing clearing cookie {name}: {cookies:?}"));
+            assert!(
+                cookie.contains("Max-Age=0"),
+                "cookie was not expired: {cookie}"
+            );
+            assert!(
+                cookie.contains("Expires=Thu, 01 Jan 1970 00:00:00 GMT"),
+                "cookie has no epoch expiry: {cookie}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_auth_session_requires_session() {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let res = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/auth/session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn delete_auth_session_best_effort_device_revoke() {
+        let supabase = SupabaseClient::new("http://127.0.0.1:1", SERVICE_KEY).unwrap();
+        let app = test_state_with_supabase(std::path::Path::new("/nonexistent"), supabase);
+        let user_id = auth::upsert_telegram_user(&app.db, 92, "revoke-user").unwrap();
+        let token = auth::create_session(&app.db, user_id, "device-hash", 168).unwrap();
+
+        let res = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/auth/session")
+                    .header("cookie", format!("{}={token}", auth::SESSION_COOKIE))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(auth::valid_session(&app.db, &token).is_none());
     }
 
     fn temp_db_dir(tag: &str) -> std::path::PathBuf {

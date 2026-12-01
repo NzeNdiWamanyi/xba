@@ -387,6 +387,49 @@ pub(crate) async fn get_api_me(user: AuthUser) -> Response {
     .into_response()
 }
 
+/// `DELETE /auth/session` — deletes the caller's session and then revokes its
+/// device in Supabase. Device revocation is best-effort so an unavailable
+/// identity service cannot keep a user signed in locally.
+pub(crate) async fn delete_auth_session(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    _user: AuthUser,
+) -> Response {
+    let Some(raw_token) = cookie_value(&headers, SESSION_COOKIE) else {
+        return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let Some(session) = valid_session(&app.db, &raw_token) else {
+        return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if let Err(error) = delete_session(&app.db, &raw_token) {
+        tracing::error!(error = %error, "logout failed: session deletion failed");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "logout failed");
+    }
+    if let Err(error) = app.supabase.revoke_device(&session.device_token_hash).await {
+        tracing::warn!(error = %error, "device revocation failed during logout");
+    }
+
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let session_cookie = format!(
+        "{SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    );
+    let csrf_cookie = format!(
+        "{CSRF_COOKIE}=; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    );
+    for cookie in [session_cookie, csrf_cookie] {
+        match HeaderValue::from_str(&cookie) {
+            Ok(value) => {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "logout failed: invalid cookie header");
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "logout failed");
+            }
+        }
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
