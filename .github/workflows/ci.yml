@@ -46,4 +46,5 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+      - run: deno check --frozen login-start/index.ts login-poll/index.ts telegram-webhook/index.ts
       - run: deno test --allow-env

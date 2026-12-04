@@ -110,6 +110,19 @@ npm run build   # tsc -b && vite build -> dist/
 npm run dev     # vite dev server with HMR (http://localhost:5173)
 ```
 
+## Supabase functions (`supabase/functions/`)
+
+```sh
+cd supabase/functions
+deno check --frozen login-start/index.ts login-poll/index.ts telegram-webhook/index.ts
+deno check --frozen _shared/cors.ts _shared/auth_db.ts
+deno test --allow-env
+```
+
+`deno check` type-checks the deployed entrypoints; `--frozen` refuses to update
+`deno.lock`, so a dependency change must be committed alongside the code. CI runs
+both commands.
+
 ## Repo layout
 
 | Path | Responsibility | PRD section |
