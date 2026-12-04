@@ -13,6 +13,14 @@ pub mod server;
 /// SQLite persistence: migrations and schema (PRD section 10).
 pub mod persistence;
 
+/// Supabase REST client: device lookup, heartbeat and revocation via
+/// PostgREST (issue #5).
+pub mod supabase;
+
+/// Authentication store: token primitives, Telegram user upsert and SQLite
+/// session lifecycle (issue #5).
+pub mod auth;
+
 /// Browser session lifecycle and control via CDP (PRD section 5, 6).
 pub mod browser;
 

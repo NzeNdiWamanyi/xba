@@ -1,11 +1,12 @@
-//! SQLite persistence — schema migrations for the six PRD section 10 tables
-//! (users, browser_sessions, tasks, task_events, providers, models).
-//! Credentials are referenced, never stored raw (PRD section 12).
+//! SQLite persistence — schema migrations for the PRD section 10 tables
+//! (users, browser_sessions, tasks, task_events, providers, models) and the
+//! Telegram auth `sessions` table (issue #5). Credentials are referenced,
+//! never stored raw (PRD section 12).
 
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::ffi::{Error as FfiError, SQLITE_CANTOPEN};
+use rusqlite::ffi::{Error as FfiError, SQLITE_CANTOPEN, SQLITE_CONSTRAINT};
 use rusqlite::Error as SqliteError;
 
 /// Ordered schema migrations; `MIGRATIONS[n]` upgrades schema version n to
@@ -65,6 +66,33 @@ const MIGRATIONS: &[&str] = &[
         enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
         UNIQUE (provider_id, model_identifier)
     );",
+    // 002: Telegram auth (issue #5). SQLite cannot drop a column constraint,
+    // so users is rebuilt — email becomes nullable (Telegram identities have
+    // no email) but stays UNIQUE (PRD keeps email as a user identity field;
+    // SQLite permits multiple NULLs under a UNIQUE constraint) — and Telegram
+    // identity columns are added. Sessions stores issued login sessions keyed
+    // by their token hash.
+    "CREATE TABLE users_new (
+        id                INTEGER PRIMARY KEY,
+        email             TEXT UNIQUE,
+        password_hash     TEXT,
+        telegram_user_id  INTEGER UNIQUE,
+        telegram_username TEXT,
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    INSERT INTO users_new (id, email, password_hash, created_at)
+        SELECT id, email, password_hash, created_at FROM users;
+    DROP TABLE users;
+    ALTER TABLE users_new RENAME TO users;
+    CREATE TABLE sessions (
+        id                TEXT PRIMARY KEY,
+        user_id           INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        device_token_hash TEXT,
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        expires_at        TEXT NOT NULL
+    );
+    CREATE INDEX idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX idx_sessions_expires_at ON sessions(expires_at);",
 ];
 
 /// Handle to the SQLite database: one mutex-guarded connection (rusqlite
@@ -107,23 +135,29 @@ impl Db {
     /// Apply every migration after the current `PRAGMA user_version`; each
     /// migration runs in its own transaction with the version bump inside
     /// it, so an interrupted run leaves either the old or the new version,
-    /// never partial DDL. Re-running when everything is applied is a no-op.
-    /// Returns the resulting schema version.
+    /// never partial DDL. Foreign key enforcement is disabled for the run —
+    /// rebuilding a table means dropping the old one, and an enforced DROP
+    /// performs an implicit DELETE whose ON DELETE CASCADE actions would
+    /// wipe dependent rows (sqlite.org/lang_altertable.html, item 1) — and
+    /// `foreign_key_check` must come back clean before enforcement is
+    /// restored. Re-running when everything is applied is a no-op. Returns
+    /// the resulting schema version.
     pub fn migrate(&self) -> rusqlite::Result<i64> {
         let mut conn = self.0.lock().expect("persistence mutex poisoned");
         let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        for (index, sql) in MIGRATIONS
-            .iter()
-            .enumerate()
-            .skip(current.max(0).min(MIGRATIONS.len() as i64) as usize)
-        {
-            let version = (index + 1) as i64;
-            let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", version)?;
-            tx.commit()?;
+        let start = current.max(0).min(MIGRATIONS.len() as i64) as usize;
+        if start == MIGRATIONS.len() {
+            return Ok(MIGRATIONS.len() as i64);
         }
-        Ok(MIGRATIONS.len() as i64)
+        // The pragma is a no-op inside a transaction, so enforcement is
+        // toggled on the connection around the per-migration transactions.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let outcome = apply_migrations(&mut conn, start)
+            .and_then(|version| ensure_foreign_keys_hold(&conn).map(|()| version));
+        // Restore enforcement even after a failed migration: the connection
+        // serves all later database work.
+        enable_foreign_keys(&conn)?;
+        outcome
     }
 
     /// Current schema version (`PRAGMA user_version`).
@@ -133,15 +167,60 @@ impl Db {
             .expect("persistence mutex poisoned")
             .query_row("PRAGMA user_version", [], |row| row.get(0))
     }
+
+    /// Run `f` with the underlying connection: escape hatch for arbitrary SQL
+    /// (e.g. auth-store statements and assertions in tests) that has no
+    /// dedicated method. Deliberately not part of the public API surface;
+    /// never call another `Db` method from inside `f` — the mutex is already
+    /// held and is not re-entrant.
+    #[doc(hidden)]
+    pub fn with_connection<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let conn = self.0.lock().expect("persistence mutex poisoned");
+        f(&conn)
+    }
 }
 
 fn enable_foreign_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")
 }
 
+/// Apply `MIGRATIONS[start..]` in order; each migration runs in its own
+/// transaction with the version bump inside it.
+fn apply_migrations(conn: &mut rusqlite::Connection, start: usize) -> rusqlite::Result<i64> {
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(start) {
+        let version = (index + 1) as i64;
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+    }
+    Ok(MIGRATIONS.len() as i64)
+}
+
+/// `PRAGMA foreign_key_check` yields one row per unresolved parent/child
+/// reference; run after migrations (which execute with enforcement off) so
+/// violations enabled by that window fail the run.
+fn ensure_foreign_keys_hold(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    match rows.next() {
+        Some(Ok(table)) => Err(SqliteError::SqliteFailure(
+            FfiError::new(SQLITE_CONSTRAINT),
+            Some(format!(
+                "foreign key violation in table {table} after migrations"
+            )),
+        )),
+        Some(Err(err)) => Err(err),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Db;
+    use super::{Db, MIGRATIONS};
     use std::path::PathBuf;
 
     /// Temp directory for test databases, following the repo idiom in
@@ -192,13 +271,14 @@ mod tests {
     fn fresh_db_migrates_to_full_schema() {
         let dir = temp_dir("fresh");
         let db = Db::open(&dir.join("xba.db")).unwrap();
-        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 2);
         assert_eq!(
             table_names(&db),
             [
                 "browser_sessions",
                 "models",
                 "providers",
+                "sessions",
                 "task_events",
                 "tasks",
                 "users"
@@ -212,7 +292,17 @@ mod tests {
         let db = Db::open(&dir.join("xba.db")).unwrap();
         db.migrate().unwrap();
         let expected: &[(&str, &[&str])] = &[
-            ("users", &["id", "email", "password_hash", "created_at"]),
+            (
+                "users",
+                &[
+                    "id",
+                    "email",
+                    "password_hash",
+                    "telegram_user_id",
+                    "telegram_username",
+                    "created_at",
+                ],
+            ),
             (
                 "browser_sessions",
                 &[
@@ -266,6 +356,16 @@ mod tests {
                     "enabled",
                 ],
             ),
+            (
+                "sessions",
+                &[
+                    "id",
+                    "user_id",
+                    "device_token_hash",
+                    "created_at",
+                    "expires_at",
+                ],
+            ),
         ];
         for (table, columns) in expected {
             let names = column_names(&db, table);
@@ -275,17 +375,134 @@ mod tests {
     }
 
     #[test]
+    fn users_email_is_nullable_after_migration_002() {
+        // INSERT INTO users (password_hash) VALUES (NULL) succeeds (no email,
+        // no telegram id yet) and PRAGMA table_info(users) row for email shows
+        // notnull == 0
+        let dir = temp_dir("email-nullable");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        db.migrate().unwrap();
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        conn.execute("INSERT INTO users (password_hash) VALUES (NULL)", [])
+            .unwrap();
+        let notnull: i64 = conn
+            .query_row(
+                "SELECT \"notnull\" FROM pragma_table_info('users') WHERE name = 'email'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(notnull, 0);
+    }
+
+    #[test]
+    fn users_email_stays_unique_after_migration_002() {
+        let dir = temp_dir("email-unique");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        db.migrate().unwrap();
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+            .unwrap();
+        // Telegram-only users have no email; several NULLs remain allowed.
+        conn.execute("INSERT INTO users (email) VALUES (NULL)", [])
+            .unwrap();
+        conn.execute("INSERT INTO users (email) VALUES (NULL)", [])
+            .unwrap();
+        assert!(
+            conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+                .is_err(),
+            "duplicate email must violate the UNIQUE constraint"
+        );
+    }
+
+    #[test]
+    fn sessions_cascade_delete_with_user() {
+        // insert user + session, DELETE the user, sessions row count == 0
+        let dir = temp_dir("cascade");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        db.migrate().unwrap();
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, expires_at)
+             VALUES ('sess-1', 1, '2027-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM users WHERE id = 1", []).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn rebuild_migration_preserves_child_rows() {
+        // Regression: with foreign keys enforced, migration 002's
+        // `DROP TABLE users` performed an implicit DELETE FROM whose
+        // ON DELETE CASCADE actions wiped dependent rows. Migrations must run
+        // with enforcement off and leave `foreign_key_check` clean.
+        let dir = temp_dir("rebuild");
+        let db = Db::open(&dir.join("xba.db")).unwrap();
+        {
+            let conn = db.0.lock().expect("persistence mutex poisoned");
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute("INSERT INTO users (email) VALUES ('user@example.com')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (user_id, instruction, status) VALUES (1, 'do thing', 'new')",
+                [],
+            )
+            .unwrap();
+        }
+        db.migrate().unwrap();
+        assert_eq!(
+            column_names(&db, "users"),
+            [
+                "id",
+                "email",
+                "password_hash",
+                "telegram_user_id",
+                "telegram_username",
+                "created_at"
+            ]
+        );
+        let conn = db.0.lock().expect("persistence mutex poisoned");
+        let users: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(users, 1);
+        let tasks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tasks, 1);
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        let violations = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .count();
+        assert_eq!(violations, 0);
+    }
+
+    #[test]
     fn migrate_is_idempotent() {
         let dir = temp_dir("idempotent");
         let db = Db::open(&dir.join("xba.db")).unwrap();
-        assert_eq!(db.migrate().unwrap(), 1);
-        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 2);
+        assert_eq!(db.migrate().unwrap(), 2);
         assert_eq!(
             table_names(&db),
             [
                 "browser_sessions",
                 "models",
                 "providers",
+                "sessions",
                 "task_events",
                 "tasks",
                 "users"
@@ -299,7 +516,7 @@ mod tests {
         let path = dir.join("xba.db");
         std::fs::write(&path, b"").unwrap();
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 2);
         assert!(table_names(&db).iter().any(|name| name == "users"));
     }
 
@@ -345,6 +562,6 @@ mod tests {
     #[test]
     fn in_memory_db_migrates() {
         let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.migrate().unwrap(), 1);
+        assert_eq!(db.migrate().unwrap(), 2);
     }
 }
