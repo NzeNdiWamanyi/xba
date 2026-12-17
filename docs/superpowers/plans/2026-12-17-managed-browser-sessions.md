@@ -99,9 +99,9 @@ async fn runtime_launches_and_closes_chromium_with_its_profile() {
 }
 ```
 
-Also add `runtime_profiles_isolate_and_persist_cookies`: launch profile A, set a cookie with `Browser::set_cookies`, close it, launch profile B and prove the cookie name is absent, close B, relaunch A and prove the cookie name remains. Use `CookieParam::builder()` with a fixed test domain and cookie name; never print the cookie value. These tests exercise Chromiumoxide's real profile behavior without relying on external sites.
+Also add `runtime_profiles_isolate_and_persist_cookies`: launch profile A, set a persistent cookie with `Browser::set_cookies`, close it, launch profile B and prove the cookie name is absent, close B, relaunch A and prove the cookie name remains. Use `CookieParam::builder()` with a fixed test URL, a future `TimeSinceEpoch`, and a cookie name; never print the cookie value. Chromiumoxide treats cookies without an expiry as session cookies, so the test must set one. This exercises real profile behavior without relying on external sites.
 
-Add `runtime_close_timeout_kills_and_reaps_chromium`: launch a real browser, call the private close helper with a zero-duration timeout, and assert it returns only after Chromiumoxide's `kill` and child `wait` complete.
+Add `runtime_close_timeout_kills_and_reaps_chromium`: launch a real browser, call the private close helper with a zero-duration timeout, assert it returns successfully after Chromiumoxide's `kill` and child `wait`, and assert `Browser::try_wait()` reports the child exited.
 
 - [ ] **Step 2: Run the new test and verify the expected red**
 
@@ -120,12 +120,12 @@ pub struct BrowserRuntime {
 }
 ```
 
-Build the browser config with `user_data_dir(profile_dir)`, launch using `Browser::launch`, and continuously poll the returned `Handler` with `futures::StreamExt`. Publish the terminal handler result through the watch channel. On close, call `Browser::close`, wait for the child to exit, and join the handler task under a bounded timeout. If graceful close times out, call Chromiumoxide's `Browser::kill` and still await the handler task so no child is left unreaped. Convert errors to a typed internal error without copying browser stderr into API-facing messages.
+Build the browser config with `user_data_dir(profile_dir)`, launch using `Browser::launch`, and continuously poll the returned `Handler` with `futures::StreamExt`. Publish the terminal handler result through the watch channel. On close, call `Browser::close`, wait for the child to exit, and join the handler task under a bounded timeout. If graceful close fails, call Chromiumoxide's `Browser::kill`, await the child and handler, and treat the expected websocket reset as a successful close only after the child is confirmed exited. Return a shutdown error if kill, child wait, or handler join fails. Convert errors to a typed internal error without copying browser stderr into API-facing messages.
 
-- [ ] **Step 4: Run the real-browser test**
+- [ ] **Step 4: Run all real-browser runtime tests**
 
-Run: `cargo test runtime_launches_and_closes_chromium_with_its_profile -- --nocapture`
-Expected: PASS with the profile directory created and the Chromium child closed.
+Run: `cargo test browser::tests -- --nocapture`
+Expected: PASS for launch/close timing and RSS output, cookie isolation and persistence across profile relaunch, and bounded forced termination.
 
 - [ ] **Step 5: Commit the runtime adapter**
 
@@ -137,7 +137,7 @@ Changes:
 - Add a real-browser runtime wrapper that drives and closes Chromium safely.
 
 Verification:
-- `cargo test runtime_launches_and_closes_chromium_with_its_profile -- --nocapture`: passed
+- `cargo test browser::tests -- --nocapture`: passed
 ```
 
 ### Task 2: Add owner-scoped browser-session persistence
