@@ -1,0 +1,512 @@
+# Managed Browser Sessions Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox syntax for tracking.
+
+**Goal:** Implement authenticated, persistent, isolated managed Chromium sessions for issue #6.
+
+**Architecture:** Add a concrete Chromiumoxide runtime and session manager in `src/browser.rs`. Persist session metadata and owner-scoped state transitions through the existing SQLite `browser_sessions` table, then expose the manager through authenticated Axum routes. Run a real browser per session with a unique persistent profile and a process-wide Tokio semaphore for the configured capacity.
+
+**Tech Stack:** Rust 2021, Axum 0.8, Tokio, rusqlite 0.43, Chromiumoxide 0.9.1, futures 0.3, Google Chrome or Chromium.
+
+**Spec:** `docs/superpowers/specs/2026-12-17-issue-6-managed-browser-sessions-design.md`
+
+## Global Constraints
+
+- Keep the service single-process and use the existing SQLite database.
+- Launch one Chromium process per running session with a server-generated, per-user, per-session profile directory.
+- Keep the CDP endpoint private; never return profile paths, browser process details, cookies, or credentials in API responses or logs.
+- Enforce owner-scoped reads and mutations with `AuthUser`; state-changing routes remain behind the existing CSRF middleware.
+- Treat `XBA_MAX_BROWSER_SESSIONS` as a global running-browser limit and reject zero at startup.
+- Use Chromiumoxide 0.9.1 behind the runtime adapter; drive its handler stream and record the documented upstream caveats.
+- Run acceptance tests against a real Chrome or Chromium executable; no fake browser is shipped as completed functionality.
+- Profile files are sensitive and are not encrypted by this design; restrict them to the service account and document the limitation.
+- Do not build a browser viewer or remote-desktop stack in issue #6.
+
+## Review Focus
+
+- Two simultaneous starts for one row, or many starts at the global limit, must not create duplicate or over-capacity browsers. Task 3 tests a racing start for one session and two sessions competing for a one-slot manager.
+- A caller guessing another user's integer ID must not read, start, stop, or delete that session. Task 4 covers each route with two authenticated users and asserts the other user's row is unchanged.
+- A handler error or process exit during startup, running, or stop must not leave a permanently running row or consume a capacity permit. Tasks 1 and 3 exercise handler termination, failed launch, and stop fallback with a real process.
+- Profile paths must not be client-controlled, and cleanup must not escape the server-owned root. Tasks 2 and 3 assert generated references and deletion behavior using temporary directories.
+- A graceful service restart must stop child processes, preserve profiles, and reconcile stale persisted states. Task 5 verifies manager shutdown and recovery using file-backed SQLite.
+
+---
+
+### Task 1: Add the real Chromiumoxide runtime adapter
+
+**Files:**
+- Modify: `Cargo.toml`
+- Modify: `Cargo.lock`
+- Modify: `src/browser.rs`
+
+**Interfaces:**
+- Produces `BrowserRuntime::launch(profile_dir: &Path) -> Result<BrowserRuntime, BrowserError>`.
+- Produces `BrowserRuntime::close(&mut self) -> Result<(), BrowserError>`.
+- Keeps `close_with_timeout(&mut self, Duration)` private so tests can exercise the forced-kill path with a real child and production uses a fixed bounded timeout.
+- Defines `BrowserError` variants for launch, handler, timeout, and close failures; public HTTP responses never include the underlying browser output.
+- `BrowserRuntime` owns the Chromiumoxide `Browser` handle and the Tokio task driving its `Handler`.
+- In test builds only, configure Chromium with `no_sandbox()` because this execution environment runs as root. Production builds retain Chromium's sandbox and must run the service as a non-root account.
+
+- [ ] **Step 1: Write the failing real-browser lifecycle test**
+
+Add this test under a `#[cfg(test)] mod tests` in `src/browser.rs`, beginning the module with `use super::*;`:
+
+```rust
+fn temporary_profile(tag: &str) -> std::path::PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "xba-browser-{}-{nonce}-{tag}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    path
+}
+
+#[tokio::test]
+async fn runtime_launches_and_closes_chromium_with_its_profile() {
+    let profile = temporary_profile("runtime");
+    let launch_started = std::time::Instant::now();
+
+    let mut runtime = BrowserRuntime::launch(&profile).await.unwrap();
+    let launch_time = launch_started.elapsed();
+    assert!(profile.is_dir());
+
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = runtime
+        .browser
+        .get_mut_child()
+        .and_then(|child| child.as_mut_inner().id())
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let rss = status
+            .lines()
+            .find(|line| line.starts_with("VmRSS:"))
+            .unwrap_or("VmRSS: unavailable");
+        println!("Chromium main pid={pid} {rss}");
+    }
+
+    let close_started = std::time::Instant::now();
+    runtime.close().await.unwrap();
+    let close_time = close_started.elapsed();
+
+    assert!(launch_time < std::time::Duration::from_secs(45));
+    assert!(close_time < std::time::Duration::from_secs(20));
+    println!("Chromium launch={launch_time:?} close={close_time:?}");
+    let _ = std::fs::remove_dir_all(profile);
+}
+```
+
+Also add `runtime_profiles_isolate_and_persist_cookies`: launch profile A, set a cookie with `Browser::set_cookies`, close it, launch profile B and prove the cookie name is absent, close B, relaunch A and prove the cookie name remains. Use `CookieParam::builder()` with a fixed test domain and cookie name; never print the cookie value. These tests exercise Chromiumoxide's real profile behavior without relying on external sites.
+
+Add `runtime_close_timeout_kills_and_reaps_chromium`: launch a real browser, call the private close helper with a zero-duration timeout, and assert it returns only after Chromiumoxide's `kill` and child `wait` complete.
+
+- [ ] **Step 2: Run the new test and verify the expected red**
+
+Run: `cargo test runtime_launches_and_closes_chromium_with_its_profile -- --nocapture`
+Expected: compile failure because `BrowserRuntime` does not yet exist.
+
+- [ ] **Step 3: Add the minimal runtime implementation**
+
+Add `chromiumoxide = "0.9.1"` and `futures = "0.3"` to `Cargo.toml`, and add Tokio's `time` feature for bounded close and launch operations. Implement a focused runtime wrapper in `src/browser.rs`:
+
+```rust
+pub struct BrowserRuntime {
+    browser: chromiumoxide::Browser,
+    handler: tokio::task::JoinHandle<()>,
+    termination: tokio::sync::watch::Receiver<Option<Result<(), BrowserError>>>,
+}
+```
+
+Build the browser config with `user_data_dir(profile_dir)`, launch using `Browser::launch`, and continuously poll the returned `Handler` with `futures::StreamExt`. Publish the terminal handler result through the watch channel. On close, call `Browser::close`, wait for the child to exit, and join the handler task under a bounded timeout. If graceful close times out, call Chromiumoxide's `Browser::kill` and still await the handler task so no child is left unreaped. Convert errors to a typed internal error without copying browser stderr into API-facing messages.
+
+- [ ] **Step 4: Run the real-browser test**
+
+Run: `cargo test runtime_launches_and_closes_chromium_with_its_profile -- --nocapture`
+Expected: PASS with the profile directory created and the Chromium child closed.
+
+- [ ] **Step 5: Commit the runtime adapter**
+
+```text
+feat: add Chromiumoxide runtime adapter for issue #6
+
+Changes:
+- Add Chromiumoxide 0.9.1 and the direct futures dependency.
+- Add a real-browser runtime wrapper that drives and closes Chromium safely.
+
+Verification:
+- `cargo test runtime_launches_and_closes_chromium_with_its_profile -- --nocapture`: passed
+```
+
+### Task 2: Add owner-scoped browser-session persistence
+
+**Files:**
+- Modify: `src/persistence.rs`
+
+**Interfaces:**
+- Produces `BrowserSessionStatus` with variants `Stopped`, `Starting`, `Running`, `Stopping`, `Failed`, and `Crashed`, deriving `Copy`, `Clone`, `PartialEq`, `Eq`, and snake-case `Serialize`.
+- Produces `BrowserSessionRecord { id: i64, user_id: i64, display_name: String, status: BrowserSessionStatus, profile_storage_reference: Option<String>, created_at: String, updated_at: String }`, deriving `Debug`, `Clone`, `PartialEq`, and `Eq`.
+- Adds `Db::create_browser_session(user_id, display_name) -> rusqlite::Result<BrowserSessionRecord>`.
+- Adds `Db::list_browser_sessions(user_id) -> rusqlite::Result<Vec<BrowserSessionRecord>>`.
+- Adds `Db::get_browser_session(id, user_id) -> rusqlite::Result<Option<BrowserSessionRecord>>`.
+- Adds `Db::transition_browser_session(id, user_id, expected: &[BrowserSessionStatus], next, profile_reference: Option<&str>) -> rusqlite::Result<Option<BrowserSessionRecord>>`. It updates only a row matching both IDs and one of the expected states; `None` preserves the stored profile reference.
+- Adds `Db::delete_browser_session(id, user_id) -> rusqlite::Result<bool>`.
+- Adds `Db::recover_browser_sessions() -> rusqlite::Result<usize>` to mark persisted transitional or running states as failed after a process restart.
+
+- [ ] **Step 1: Write failing persistence tests**
+
+In the existing persistence test module, import `BrowserSessionStatus` and `Db` from `super`. Add:
+
+```rust
+fn migrated_db() -> Db {
+    let db = Db::open_in_memory().unwrap();
+    db.migrate().unwrap();
+    db
+}
+
+fn insert_user(db: &Db, telegram_id: i64, username: &str) -> i64 {
+    crate::auth::upsert_telegram_user(db, telegram_id, username).unwrap()
+}
+
+#[test]
+fn create_browser_session_is_stopped_and_owned_by_creator() {
+    let db = migrated_db();
+    let user_id = insert_user(&db, 101, "alice");
+    let session = db.create_browser_session(user_id, "Research").unwrap();
+
+    assert_eq!(session.user_id, user_id);
+    assert_eq!(session.display_name, "Research");
+    assert_eq!(session.status, BrowserSessionStatus::Stopped);
+    assert_eq!(db.get_browser_session(session.id, user_id).unwrap(), Some(session));
+}
+```
+
+Also test that one user's list excludes another user's rows, wrong-owner transitions return `None`, invalid source states do not change rows, owner-scoped deletion leaves a foreign row intact, and restart recovery changes only active states.
+
+- [ ] **Step 2: Run the persistence tests and verify the expected red**
+
+Run: `cargo test persistence::tests::create_browser_session_is_stopped_and_owned_by_creator`
+Expected: compile failure because the record, status, and persistence methods are not defined.
+
+- [ ] **Step 3: Implement the data model and SQL operations**
+
+Use the existing schema; do not add a migration. Convert legacy `ready` rows to `Stopped` and normalize them to `stopped` during recovery; convert other unknown values to a database conversion error. Keep SQL parameterized. Use a transaction for state compare-and-set and profile-reference updates. Represent only known statuses with the enum; do not silently treat unknown values as running.
+
+- [ ] **Step 4: Run all persistence tests**
+
+Run: `cargo test persistence::tests`
+Expected: existing migration tests and all new owner/state tests pass.
+
+- [ ] **Step 5: Commit persistence operations**
+
+```text
+feat: add owner-scoped browser session persistence (#6)
+
+Changes:
+- Add typed browser-session states and database records.
+- Add owner-filtered CRUD, conditional transitions, and restart recovery.
+
+Verification:
+- `cargo test persistence::tests`: passed
+```
+
+### Task 3: Implement the session manager, capacity control, and profile isolation
+
+**Files:**
+- Modify: `src/browser.rs`
+- Modify: `src/persistence.rs` only if a focused SQL operation is missing
+
+**Interfaces:**
+- Produces `BrowserSessionManager::new(db: Arc<Db>, profile_root: PathBuf, max_sessions: u32) -> Result<Self, BrowserSessionError>`.
+- Adds async methods `create(user_id, display_name) -> Result<BrowserSessionRecord, BrowserSessionError>`, `list(user_id) -> Result<Vec<BrowserSessionRecord>, BrowserSessionError>`, `get(user_id, id) -> Result<BrowserSessionRecord, BrowserSessionError>`, `start(user_id, id) -> Result<BrowserSessionRecord, BrowserSessionError>`, `stop(user_id, id) -> Result<BrowserSessionRecord, BrowserSessionError>`, `delete(user_id, id) -> Result<(), BrowserSessionError>`, and `shutdown() -> Result<(), BrowserSessionError>`.
+- Adds a `#[cfg(test)]` helper that kills one managed browser process so the real crash monitor can be tested without introducing a fake browser.
+- `profile_reference(user_id, id)` returns the relative value `browser-profiles/{user_id}/{id}`. The filesystem path is always derived from the configured root and integer IDs, never from a request.
+- A private `profile_path(user_id, id)` derives the concrete directory and is directly testable from the module's child test module.
+- Errors distinguish `NotFound`, `Conflict`, `CapacityReached`, and internal launch, close, and filesystem failures.
+
+- [ ] **Step 1: Write failing manager tests**
+
+In `src/browser.rs`'s child test module, import `BrowserSessionManager`, `BrowserRuntime`, and the persistence types from their parent modules. Define the browser-specific in-memory database and user helpers below, then add tests proving:
+
+```rust
+fn browser_test_db() -> Arc<Db> {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    db.migrate().unwrap();
+    db
+}
+
+fn insert_browser_user(db: &Db, telegram_id: i64, username: &str) -> i64 {
+    crate::auth::upsert_telegram_user(db, telegram_id, username).unwrap()
+}
+
+async fn manager_with_capacity(
+    max_sessions: u32,
+) -> (BrowserSessionManager, Arc<Db>) {
+    let db = browser_test_db();
+    let profile_root = temporary_profile("manager");
+    let manager =
+        BrowserSessionManager::new(db.clone(), profile_root, max_sessions).unwrap();
+    (manager, db)
+}
+
+#[tokio::test]
+async fn start_stop_reuses_the_same_persistent_profile() {
+    let (manager, db) = manager_with_capacity(1).await;
+    let user_id = insert_browser_user(&db, 201, "alice");
+    let created = manager.create(user_id, "Research").await.unwrap();
+    let profile_path = manager.profile_path(user_id, created.id);
+
+    let running = manager.start(user_id, created.id).await.unwrap();
+    assert_eq!(running.status, BrowserSessionStatus::Running);
+    let stopped = manager.stop(user_id, created.id).await.unwrap();
+    assert_eq!(stopped.status, BrowserSessionStatus::Stopped);
+
+    let restarted = manager.start(user_id, created.id).await.unwrap();
+    assert_eq!(restarted.status, BrowserSessionStatus::Running);
+    manager.stop(user_id, created.id).await.unwrap();
+    manager.delete(user_id, created.id).await.unwrap();
+    assert!(!profile_path.exists());
+    assert!(manager.get(user_id, created.id).await.is_err());
+}
+```
+
+The profile cookie persistence and cross-profile isolation test is owned by Task 1's runtime adapter test. Here add manager-level tests that assert each owner/session pair resolves to a distinct profile path, that stop/start reuses the saved relative reference, and that delete removes only that session's directory.
+
+Add a capacity test with `max_sessions = 1`: start two different sessions concurrently using `tokio::join!`, assert exactly one starts, assert the other returns `CapacityReached`, then stop the running session. Add a same-session concurrent-start test and assert no duplicate browser is launched.
+
+Add `unexpected_browser_exit_marks_crashed_and_releases_capacity`: start a real session, use the test-only process-kill helper, wait under a five-second timeout for the persisted state to become `Crashed`, then prove another session can start with capacity one.
+
+Add `profile_creation_failure_sets_failed_and_releases_capacity`: create a session, make its derived profile path a regular file, assert start returns the typed filesystem failure and the row is `Failed`, then create a second session with a different valid profile path and prove it can start with the same one-slot manager.
+
+- [ ] **Step 2: Run manager tests and verify the expected red**
+
+Run: `cargo test browser::tests::start_stop_reuses_the_same_persistent_profile -- --nocapture`
+Expected: compile failure because the manager type and methods are not defined.
+
+- [ ] **Step 3: Implement manager state transitions**
+
+Use a Tokio semaphore with one owned permit per live Chromium process. First return the current record for an already running session; then acquire a permit before changing an eligible row to `starting`. Return `CapacityReached` without a database state change when full. Use conditional SQLite transitions so competing starts cannot both reserve the same session. Store live runtime handles in a Tokio-protected map keyed by session ID, but do not hold the SQLite mutex or map lock across browser launch/close awaits.
+
+On launch success, insert the runtime while the row remains `starting`, conditionally transition `starting` to `running`, then start the monitor before returning. This ordering prevents a stop request from seeing `running` before the runtime is available. On launch failure, persist `failed` and release the permit. The runtime's handler task publishes its terminal result through a Tokio watch channel. A manager monitor waits on that channel, conditionally changes `running` to `crashed`, and owns the semaphore permit so the permit is released when the handler ends. The monitor checks an already-published result before waiting so an immediate crash is not missed. A normal stop marks `stopping` before closing, so the monitor does not misclassify an expected exit. Retain a crashed runtime handle for cleanup; stop or delete closes it, and a subsequent start removes it before relaunching. Repeated start on `running` and stop on `stopped` return the current record without creating another process.
+
+If profile-directory creation fails before launch, persist `failed` and release the permit. Do not include the path or OS error text in the HTTP response.
+
+Build the profile at `<database-parent>/browser-profiles/<user_id>/<session_id>`. Store only its relative reference. Before deletion, derive the directory from IDs, verify it is beneath the canonical profile root, stop the browser, remove the directory, then delete the owner-scoped row. If removal fails, keep the stopped row.
+
+- [ ] **Step 4: Run manager and persistence tests**
+
+Run: `cargo test browser::tests -- --nocapture`
+Expected: real Chrome lifecycle, profile isolation, profile persistence, capacity, and duplicate-start tests pass.
+
+- [ ] **Step 5: Commit the session manager**
+
+```text
+feat: manage isolated Chromium sessions (#6)
+
+Changes:
+- Add server-owned profile paths, a real-browser session registry, and lifecycle supervision.
+- Enforce owner-scoped transitions and the configured running-session limit.
+
+Verification:
+- `cargo test browser::tests -- --nocapture`: passed
+```
+
+### Task 4: Expose authenticated session lifecycle routes
+
+**Files:**
+- Modify: `src/auth.rs`
+- Modify: `src/browser.rs`
+- Modify: `src/server.rs`
+
+**Interfaces:**
+- Add `pub browser_sessions: Arc<BrowserSessionManager>` to `AppState`.
+- Add handlers for `POST /sessions`, `GET /sessions`, `GET /sessions/:id`, `POST /sessions/:id/start`, `POST /sessions/:id/stop`, and `DELETE /sessions/:id`.
+- JSON session responses contain only `id`, `display_name`, `status`, `created_at`, and `updated_at`.
+- `POST /sessions` accepts optional `{ "display_name": "..." }`; when omitted or blank, use `"Browser session"`.
+- Return 201 for create, 200 for list/get/start/stop, and 204 for successful delete. Return 404 for both absent and foreign-owned IDs, 409 for invalid transitions, 429 for capacity, and a safe 503 for browser process failures.
+- Axum 0.8 route declarations use `/sessions/{id}` and `/sessions/{id}/start`; clients still request the normal `/sessions/123` URL path.
+
+- [ ] **Step 1: Write failing route tests**
+
+In `src/server.rs` tests, add helpers with these exact signatures: `session_test_state() -> (AppState, i64, String, String, String, String)` returns the app, Alice's user ID, Alice and Bob session cookies, and Alice and Bob CSRF tokens; `create_session_via_api(&AppState, &str, &str) -> i64` creates one session and parses its ID; `request_session(&AppState, &str, &str, &str, &str) -> Response` sends a method/path with the matching auth and CSRF cookies/header. Build the state from the existing in-memory `test_state`, add Alice and Bob through `auth::upsert_telegram_user`, and create their session tokens with `auth::create_session`.
+
+Then add:
+
+```rust
+#[tokio::test]
+async fn session_routes_require_authentication_and_owner_scope() {
+    let (app, alice_user_id, alice_cookie, bob_cookie, alice_csrf, bob_csrf) =
+        session_test_state();
+    let alice_session_id = create_session_via_api(&app, &alice_cookie, &alice_csrf).await;
+
+    let response = request_session(
+        &app,
+        &bob_cookie,
+        &bob_csrf,
+        "GET",
+        &format!("/sessions/{alice_session_id}"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.browser_sessions
+            .get(alice_user_id, alice_session_id)
+            .await
+            .unwrap()
+            .status,
+        crate::persistence::BrowserSessionStatus::Stopped
+    );
+}
+```
+
+Also test unauthenticated GET, CSRF rejection for create/start/stop/delete, caller-only listing, owner-only single-session reads and mutations, invalid IDs, and response omission of `user_id`, profile reference, and CDP details. For unauthenticated state-changing requests, provide a matching CSRF cookie/header so the auth rejection is what the assertion measures.
+
+- [ ] **Step 2: Run the route tests and verify the expected red**
+
+Run: `cargo test server::tests::session_routes_require_authentication_and_owner_scope`
+Expected: compile failure because `AppState` and the router do not yet expose the manager/routes.
+
+- [ ] **Step 3: Wire handlers and router**
+
+Implement handlers in `src/browser.rs` using `State<AppState>`, `AuthUser`, `Path<i64>`, and `Json`. Keep ownership checks in the manager/database boundary rather than trusting a client-supplied user ID. Add the routes to `build_router` before the existing route layer so all state changes receive CSRF validation. Keep `/api/browser-sessions` compatible with the existing frontend. Add the manager field to `AppState` and construct a manager in production `run` and in both router test-state constructors; Task 5 adds recovery and shutdown around that construction.
+
+- [ ] **Step 4: Run authenticated route tests**
+
+Run: `cargo test server::tests -- --nocapture`
+Expected: all existing auth/CSRF tests and new lifecycle route tests pass.
+
+- [ ] **Step 5: Commit the HTTP API**
+
+```text
+feat: add authenticated browser session routes (#6)
+
+Changes:
+- Expose create, list, inspect, start, stop, and destroy endpoints.
+- Enforce auth, CSRF, owner-scoped 404 behavior, and safe error responses.
+
+Verification:
+- `cargo test server::tests -- --nocapture`: passed
+```
+
+### Task 5: Integrate configuration, restart recovery, and graceful shutdown
+
+**Files:**
+- Modify: `src/server.rs`
+- Modify: `src/auth.rs`
+- Modify: `src/browser.rs`
+- Modify: `src/persistence.rs`
+
+**Interfaces:**
+- `run` constructs the manager from the migrated database, a profile root adjacent to `XBA_DB_PATH`, and `max_browser_sessions`.
+- Configuration rejects `XBA_MAX_BROWSER_SESSIONS=0` with an error naming the variable.
+- `BrowserSessionManager::recover()` marks persisted `starting`, `running`, or `stopping` rows as `failed`, and legacy `ready` rows as `stopped`, before accepting requests.
+- After Axum graceful shutdown completes, `run` calls `BrowserSessionManager::shutdown()` to close each browser and persist `stopped`.
+
+- [ ] **Step 1: Write failing configuration and recovery tests**
+
+Add a config test with `XBA_MAX_BROWSER_SESSIONS=0` and assert the result is an error naming that variable. Add a file-backed SQLite test that inserts one row in each lifecycle state, invokes `recover`, and proves only active/transitional states change to `failed` while legacy `ready` changes to `stopped`. Add a real-browser manager restart test: start with manager A and file-backed SQLite, call `shutdown`, drop manager A, reopen the database and manager B with the same paths, run recovery, start the same session from its existing profile, then stop it. Assert the row and profile survive the manager restart.
+
+- [ ] **Step 2: Run the tests and verify the expected red**
+
+Run: `cargo test server::tests::zero_browser_limit_fails && cargo test persistence::tests::recovery_marks_stale_browser_sessions_failed`
+Expected: the first test fails because zero is accepted and the second fails because recovery is not implemented.
+
+- [ ] **Step 3: Wire manager startup and shutdown**
+
+Reject zero during `config_from_pairs`. Derive the profile root from `config.db_path.parent()` (use the current directory when the path has no parent). Construct `AppState.browser_sessions`, run recovery before serving requests, and call manager shutdown after `axum::serve(...).with_graceful_shutdown(...)` returns. Continue closing every live browser even if one close fails; return or log the first safe error after all cleanup attempts.
+
+- [ ] **Step 4: Run startup and shutdown tests**
+
+Run: `cargo test server::tests && cargo test persistence::tests`
+Expected: config, stale-state, manager shutdown, and existing tests pass.
+
+- [ ] **Step 5: Commit lifecycle recovery**
+
+```text
+feat: recover and shut down browser sessions safely (#6)
+
+Changes:
+- Validate a nonzero session limit and reconcile stale persisted states.
+- Close managed browsers during graceful Axum shutdown while retaining profiles.
+
+Verification:
+- `cargo test server::tests`: passed
+- `cargo test persistence::tests`: passed
+```
+
+### Task 6: Document runtime requirements, CI, and measured evaluation
+
+**Files:**
+- Modify: `.github/workflows/ci.yml`
+- Modify: `docs/development.md`
+- Modify: `docs/superpowers/specs/2026-12-17-issue-6-managed-browser-sessions-design.md`
+
+**Interfaces:**
+- CI verifies `google-chrome --version` before `cargo test`; if the runner does not provide Chrome, add a pinned setup step rather than skipping real-browser tests.
+- Development docs state that production must have Chrome or Chromium on `PATH`, run the service as a non-root account with the browser sandbox enabled, and persist/protect the database-adjacent `browser-profiles/` directory.
+- The design spec records the actual Chrome version, real test results, launch/stop timing, the measured process memory scope, source links, upstream issues #346 and #347, and the interactive-viewing limitation.
+
+- [ ] **Step 1: Add the CI and documentation changes**
+
+Update the Rust CI job with a Chrome version check before `cargo test`. Update the prerequisites and `XBA_MAX_BROWSER_SESSIONS` row in `docs/development.md`. Replace the spec's pending performance statement with measured results only after collecting them; state the environment and any measurement limitations.
+
+- [ ] **Step 2: Run the real-browser evaluation**
+
+Run:
+
+```sh
+google-chrome --version
+cargo test browser::tests::runtime_launches_and_closes_chromium_with_its_profile -- --nocapture
+```
+
+Record browser version and the launch/stop timings emitted by the real-browser test. On Linux, the test reads `/proc/<pid>/status` for the PID returned by Chromiumoxide and prints `VmRSS`; document that this is the main browser process only and excludes renderer subprocesses. Do not present that sample as total session memory.
+
+- [ ] **Step 3: Run full verification**
+
+Run:
+
+```sh
+cargo fmt --check --all
+cargo build --release
+cargo clippy -- -D warnings
+cargo test
+```
+
+Expected: all four commands pass, including real-browser lifecycle tests; no browser tests are skipped.
+
+- [ ] **Step 4: Update the knowledge graph**
+
+Run: `graphify update .` from the repository root after verification.
+
+- [ ] **Step 5: Review the complete diff and commit documentation**
+
+Run `git diff --check`, inspect `git diff --stat`, and review every changed file. Confirm no CDP endpoint, profile path, cookie, or credential was added to any API response or log.
+
+```text
+docs: record managed browser runtime evaluation (#6)
+
+Changes:
+- Document Chrome installation, non-root runtime, and persistent profile storage.
+- Record measured Chromiumoxide results, tested version, and known limitations.
+- Require a real Chrome binary in CI before browser acceptance tests.
+
+Verification:
+- `cargo fmt --check --all`: passed
+- `cargo build --release`: passed
+- `cargo clippy -- -D warnings`: passed
+- `cargo test`: passed
+- `graphify update .`: completed
+```
+
+## Final Acceptance Checklist
+
+- [ ] All six issue routes are authenticated, owner-scoped, and CSRF-protected for state changes.
+- [ ] A real Chromium process starts, stops, restarts with its profile, and is destroyed with its profile.
+- [ ] Profiles do not share cookies or storage across users or sessions.
+- [ ] Startup failures, unexpected browser exits, stale database states, and graceful shutdown are handled.
+- [ ] The configured global running-session limit holds under concurrent starts.
+- [ ] CI runs real-browser tests against a known Chrome binary.
+- [ ] Chromiumoxide 0.9.1 evaluation includes observed results and limitations; interactive viewing is documented as a follow-up, with no public CDP endpoint.
+- [ ] Full verification and graph update results are recorded before creating the PR.

@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-17
 
-**Status:** Draft for partner review
+**Status:** Approved for implementation
 **Issue:** [NzeNdiWamanyi/xba#6](https://github.com/NzeNdiWamanyi/xba/issues/6)
 
 ## Goal and constraints
