@@ -249,6 +249,10 @@ impl BrowserSessionManager {
             .ok_or(BrowserSessionError::NotFound)
     }
 
+    pub async fn recover(&self) -> Result<usize, BrowserSessionError> {
+        self.db.recover_browser_sessions().map_err(Into::into)
+    }
+
     fn profile_reference(&self, user_id: i64, id: i64) -> String {
         format!("browser-profiles/{user_id}/{id}")
     }
@@ -891,6 +895,12 @@ mod tests {
         db
     }
 
+    fn file_backed_browser_test_db(path: &Path) -> Arc<Db> {
+        let db = Arc::new(Db::open(path).unwrap());
+        db.migrate().unwrap();
+        db
+    }
+
     fn insert_browser_user(db: &Db, telegram_id: i64, username: &str) -> i64 {
         crate::auth::upsert_telegram_user(db, telegram_id, username).unwrap()
     }
@@ -1084,5 +1094,103 @@ mod tests {
         manager.delete(user_id, next.id).await.unwrap();
         std::fs::remove_file(failing_path).unwrap();
         manager.delete(user_id, failed.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manager_recover_marks_stale_states_and_normalizes_legacy_ready() {
+        let root = temporary_profile("recover");
+        let db = file_backed_browser_test_db(&root.join("xba.db"));
+        let user_id = insert_browser_user(&db, 208, "alice");
+
+        for (index, status) in [
+            BrowserSessionStatus::Running,
+            BrowserSessionStatus::Starting,
+            BrowserSessionStatus::Stopping,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session = db
+                .create_browser_session(user_id, &format!("Active {index}"))
+                .unwrap();
+            db.transition_browser_session(
+                session.id,
+                user_id,
+                &[BrowserSessionStatus::Stopped],
+                status,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        let legacy = db.create_browser_session(user_id, "Legacy ready").unwrap();
+        db.with_connection(|connection| {
+            connection.execute(
+                "UPDATE browser_sessions SET status = 'ready' WHERE id = ?1",
+                [legacy.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let manager =
+            BrowserSessionManager::new(db.clone(), root.join("browser-profiles"), 2).unwrap();
+        assert_eq!(manager.recover().await.unwrap(), 4);
+        assert_eq!(
+            manager.get(user_id, legacy.id).await.unwrap().status,
+            BrowserSessionStatus::Stopped
+        );
+        assert_eq!(
+            db.list_browser_sessions(user_id)
+                .unwrap()
+                .into_iter()
+                .filter(|session| session.status == BrowserSessionStatus::Failed)
+                .count(),
+            3
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn manager_restart_reuses_the_persistent_profile() {
+        let _guard = BROWSER_TEST_LOCK.lock().await;
+        let root = temporary_profile("restart");
+        let database_path = root.join("xba.db");
+        let profile_root = root.join("browser-profiles");
+        let db = file_backed_browser_test_db(&database_path);
+        let user_id = insert_browser_user(&db, 209, "alice");
+        let first_manager =
+            BrowserSessionManager::new(db.clone(), profile_root.clone(), 1).unwrap();
+        let session = first_manager.create(user_id, "Restart").await.unwrap();
+        let profile_path = first_manager.profile_path(user_id, session.id);
+        let started = first_manager.start(user_id, session.id).await.unwrap();
+        let profile_reference = started.profile_storage_reference.clone();
+
+        first_manager.shutdown().await.unwrap();
+        assert!(profile_path.is_dir());
+        drop(first_manager);
+        drop(db);
+
+        let reopened_db = file_backed_browser_test_db(&database_path);
+        let second_manager =
+            BrowserSessionManager::new(reopened_db.clone(), profile_root, 1).unwrap();
+        second_manager.recover().await.unwrap();
+        let recovered = second_manager.get(user_id, session.id).await.unwrap();
+        assert_eq!(recovered.status, BrowserSessionStatus::Stopped);
+        assert_eq!(recovered.profile_storage_reference, profile_reference);
+        assert_eq!(
+            second_manager
+                .start(user_id, session.id)
+                .await
+                .unwrap()
+                .status,
+            BrowserSessionStatus::Running
+        );
+        second_manager.stop(user_id, session.id).await.unwrap();
+        second_manager.delete(user_id, session.id).await.unwrap();
+        drop(second_manager);
+        drop(reopened_db);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

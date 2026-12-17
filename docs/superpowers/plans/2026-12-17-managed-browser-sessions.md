@@ -408,12 +408,15 @@ Verification:
 
 - [ ] **Step 1: Write failing configuration and recovery tests**
 
-Add a config test with `XBA_MAX_BROWSER_SESSIONS=0` and assert the result is an error naming that variable. Add a file-backed SQLite test that inserts one row in each lifecycle state, invokes `recover`, and proves only active/transitional states change to `failed` while legacy `ready` changes to `stopped`. Add a real-browser manager restart test: start with manager A and file-backed SQLite, call `shutdown`, drop manager A, reopen the database and manager B with the same paths, run recovery, start the same session from its existing profile, then stop it. Assert the row and profile survive the manager restart.
+Add a config test with `XBA_MAX_BROWSER_SESSIONS=0` and assert the result is an error naming that variable. Add a file-backed SQLite test that inserts one row in each lifecycle state, invokes manager `recover`, and proves only active/transitional states change to `failed` while legacy `ready` changes to `stopped`. Add a real-browser manager restart test: start with manager A and file-backed SQLite, call `shutdown`, drop manager A, reopen the database and manager B with the same paths, run recovery, start the same session from its existing profile, then stop it. Assert the row and profile survive the manager restart. Add a server test that starts a managed browser, serves a health request through Axum, triggers the graceful-shutdown future, and verifies the session is stopped while its profile reference remains.
 
 - [ ] **Step 2: Run the tests and verify the expected red**
 
-Run: `cargo test server::tests::zero_browser_limit_fails && cargo test persistence::tests::recovery_marks_stale_browser_sessions_failed`
-Expected: the first test fails because zero is accepted and the second fails because recovery is not implemented.
+Run: `cargo test server::tests::zero_browser_limit_fails`
+Expected: FAIL because configuration currently accepts zero.
+
+Run: `cargo test browser::tests::manager_recover_marks_stale_states_and_normalizes_legacy_ready`
+Expected: compile failure because the manager does not yet have a recovery method.
 
 - [ ] **Step 3: Wire manager startup and shutdown**
 
@@ -421,8 +424,8 @@ Reject zero during `config_from_pairs`. Derive the profile root as `config.db_pa
 
 - [ ] **Step 4: Run startup and shutdown tests**
 
-Run: `cargo test server::tests && cargo test persistence::tests`
-Expected: config, stale-state, manager shutdown, and existing tests pass.
+Run: `cargo test --lib`
+Expected: config, stale-state, manager restart, graceful server shutdown, and existing backend tests pass.
 
 - [ ] **Step 5: Commit lifecycle recovery**
 
@@ -434,8 +437,7 @@ Changes:
 - Close managed browsers during graceful Axum shutdown while retaining profiles.
 
 Verification:
-- `cargo test server::tests`: passed
-- `cargo test persistence::tests`: passed
+- `cargo test --lib`: passed
 ```
 
 ### Task 6: Document runtime requirements, CI, and measured evaluation

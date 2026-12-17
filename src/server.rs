@@ -2,6 +2,7 @@
 //! check and static frontend serving (PRD sections 4, 5, 11, 14).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -113,6 +114,9 @@ pub fn config_from_pairs<'a>(
         get("XBA_MAX_BROWSER_SESSIONS"),
         4,
     )?;
+    if max_browser_sessions == 0 {
+        return Err("XBA_MAX_BROWSER_SESSIONS: value must be greater than zero".to_owned());
+    }
     let supabase_url = match get("XBA_SUPABASE_URL") {
         Some(value) if !value.is_empty() => value.to_owned(),
         _ => return Err("XBA_SUPABASE_URL must be set to a non-empty value".to_owned()),
@@ -263,13 +267,6 @@ pub async fn run(config: Config) -> std::io::Result<()> {
             .map_err(std::io::Error::other)?;
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!(
-        addr = %addr,
-        db_path = %config.db_path.display(),
-        static_dir = %config.static_dir.display(),
-        max_browser_sessions = config.max_browser_sessions,
-        "server listening"
-    );
     let db = Arc::new(db);
     let db_parent = config
         .db_path
@@ -284,6 +281,21 @@ pub async fn run(config: Config) -> std::io::Result<()> {
         )
         .map_err(std::io::Error::other)?,
     );
+    let recovered = browser_sessions
+        .recover()
+        .await
+        .map_err(|_| std::io::Error::other("browser session recovery failed"))?;
+    tracing::info!(
+        recovered_browser_sessions = recovered,
+        "browser sessions recovered"
+    );
+    tracing::info!(
+        addr = %addr,
+        db_path = %config.db_path.display(),
+        static_dir = %config.static_dir.display(),
+        max_browser_sessions = config.max_browser_sessions,
+        "server listening"
+    );
     let app = AppState {
         config,
         db,
@@ -291,13 +303,33 @@ pub async fn run(config: Config) -> std::io::Result<()> {
         limiter: Arc::new(crate::auth::LoginLimiter::default()),
         browser_sessions,
     };
+    serve_with_shutdown(app, listener, shutdown_signal()).await
+}
+
+async fn serve_with_shutdown<F>(
+    app: AppState,
+    listener: tokio::net::TcpListener,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let router = build_router(&app);
-    axum::serve(
+    let serve_result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
+    .with_graceful_shutdown(shutdown)
+    .await;
+    let shutdown_result = app
+        .browser_sessions
+        .shutdown()
+        .await
+        .map_err(|_| std::io::Error::other("managed browser shutdown failed"));
+    match serve_result {
+        Err(error) => Err(error),
+        Ok(()) => shutdown_result,
+    }
 }
 
 async fn shutdown_signal() {
@@ -1176,6 +1208,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn graceful_server_shutdown_stops_managed_browser_sessions() {
+        let _guard = crate::browser::BROWSER_TEST_LOCK.lock().await;
+        let (app, alice_id, _, _, _, _) = session_test_state();
+        let session = app
+            .browser_sessions
+            .create(alice_id, "Shutdown")
+            .await
+            .unwrap();
+        app.browser_sessions
+            .start(alice_id, session.id)
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(super::serve_with_shutdown(
+            app.clone(),
+            listener,
+            async move {
+                let _ = shutdown_receiver.await;
+            },
+        ));
+
+        let health = reqwest::get(format!("http://{address}/health"))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        shutdown_sender.send(()).unwrap();
+        server.await.unwrap().unwrap();
+
+        let stopped = app
+            .browser_sessions
+            .get(alice_id, session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            stopped.status,
+            crate::persistence::BrowserSessionStatus::Stopped
+        );
+        assert!(stopped.profile_storage_reference.is_some());
+    }
+
+    #[tokio::test]
     async fn session_list_and_responses_expose_only_the_callers_public_metadata() {
         let (app, _alice_id, alice_cookie, bob_cookie, alice_csrf, bob_csrf) = session_test_state();
         let alice_id = create_session_via_api(&app, &alice_cookie, &alice_csrf).await;
@@ -1357,6 +1433,19 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("XBA_MAX_BODY_BYTES"), "error: {err}");
+    }
+
+    #[test]
+    fn zero_browser_limit_fails() {
+        let err = config(&[
+            ("XBA_SECRET_KEY", Some("s")),
+            ("XBA_MAX_BROWSER_SESSIONS", Some("0")),
+            ("XBA_SUPABASE_URL", Some("http://supabase.test")),
+            ("XBA_SUPABASE_SERVICE_ROLE_KEY", Some("svc-key")),
+            ("XBA_SUPABASE_ANON_KEY", Some("anon-key")),
+        ])
+        .unwrap_err();
+        assert!(err.contains("XBA_MAX_BROWSER_SESSIONS"), "error: {err}");
     }
 
     #[test]
