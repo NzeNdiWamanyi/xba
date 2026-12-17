@@ -75,7 +75,7 @@ The agent controller calls the model only when reasoning is needed. Routine brow
 | Database | SQLite | Persistent local database |
 | Database library | rusqlite or SQLx SQLite | Select one, not both |
 | Logging | tracing | Structured logs, avoid sensitive page content |
-| Authentication | Minimal secure session-based auth | No unnecessary auth framework |
+| Authentication | Telegram identity via Supabase bot-code login | Axum session cookies; no passwords |
 
 ### Frontend
 
@@ -297,6 +297,11 @@ Keep credentials out of plain-text logs and model context. If encrypted storage 
 Implement only routes the UI requires. Exact routes may change during implementation.
 
 - `GET /` — UI
+- `GET /api/auth/config` — public Supabase URL and anonymous key for Telegram login
+- `POST /auth/session` — exchange an approved device token for a session cookie
+- `DELETE /auth/session` — end the caller's session and clear cookies
+- `GET /api/me` — current Telegram identity
+- `GET /api/browser-sessions` — current user's browser sessions
 - `POST /sessions` — create managed session
 - `GET /sessions` — list sessions
 - `GET /sessions/:id` — session status

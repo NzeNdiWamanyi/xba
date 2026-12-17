@@ -11,6 +11,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+# Supabase REST client (issue #5); PostgREST over rustls.
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+chrono = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [dev-dependencies]
 # Test-only: tower::ServiceExt::oneshot (router tests) and serde_json
