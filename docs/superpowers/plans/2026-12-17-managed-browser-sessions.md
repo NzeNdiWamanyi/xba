@@ -363,7 +363,7 @@ async fn session_routes_require_authentication_and_owner_scope() {
 }
 ```
 
-Also test unauthenticated GET, CSRF rejection for create/start/stop/delete, caller-only listing, owner-only single-session reads and mutations, invalid IDs, and response omission of `user_id`, profile reference, and CDP details. For unauthenticated state-changing requests, provide a matching CSRF cookie/header so the auth rejection is what the assertion measures.
+Also test a successful real-browser HTTP flow: create, POST start, POST stop, DELETE, then verify the owner-scoped row is absent. Acquire `crate::browser::BROWSER_TEST_LOCK` so this server test serializes with the module's other real-Chrome tests. Test unauthenticated GET, CSRF rejection for create/start/stop/delete, caller-only listing, owner-only single-session reads and mutations, invalid IDs, and response omission of `user_id`, profile reference, and CDP details. For unauthenticated state-changing requests, provide a matching CSRF cookie/header so the auth rejection is what the assertion measures.
 
 - [ ] **Step 2: Run the route tests and verify the expected red**
 

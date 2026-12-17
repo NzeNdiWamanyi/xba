@@ -2,7 +2,7 @@
 //! check and static frontend serving (PRD sections 4, 5, 11, 14).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
@@ -199,6 +199,16 @@ pub fn build_router(app: &AppState) -> Router {
             "/api/browser-sessions",
             get(crate::auth::get_api_browser_sessions),
         )
+        .route(
+            "/sessions",
+            post(crate::browser::create_session).get(crate::browser::list_sessions),
+        )
+        .route(
+            "/sessions/{id}",
+            get(crate::browser::get_session).delete(crate::browser::delete_session),
+        )
+        .route("/sessions/{id}/start", post(crate::browser::start_session))
+        .route("/sessions/{id}/stop", post(crate::browser::stop_session))
         .route_layer(from_fn_with_state(
             app.clone(),
             crate::auth::csrf_middleware,
@@ -260,11 +270,26 @@ pub async fn run(config: Config) -> std::io::Result<()> {
         max_browser_sessions = config.max_browser_sessions,
         "server listening"
     );
+    let db = Arc::new(db);
+    let db_parent = config
+        .db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let browser_sessions = Arc::new(
+        crate::browser::BrowserSessionManager::new(
+            db.clone(),
+            db_parent.join("browser-profiles"),
+            config.max_browser_sessions,
+        )
+        .map_err(std::io::Error::other)?,
+    );
     let app = AppState {
         config,
-        db: Arc::new(db),
+        db,
         supabase,
         limiter: Arc::new(crate::auth::LoginLimiter::default()),
+        browser_sessions,
     };
     let router = build_router(&app);
     axum::serve(
@@ -321,11 +346,22 @@ mod tests {
     ) -> AppState {
         let db = crate::persistence::Db::open_in_memory().unwrap();
         db.migrate().unwrap();
+        let db = std::sync::Arc::new(db);
+        let config = test_config(static_dir);
+        let browser_sessions = std::sync::Arc::new(
+            crate::browser::BrowserSessionManager::new(
+                db.clone(),
+                temp_db_dir("browser-profiles"),
+                config.max_browser_sessions,
+            )
+            .unwrap(),
+        );
         AppState {
-            config: test_config(static_dir),
-            db: std::sync::Arc::new(db),
+            config,
+            db,
             supabase,
             limiter: std::sync::Arc::new(auth::LoginLimiter::default()),
+            browser_sessions,
         }
     }
 
@@ -345,6 +381,94 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn session_test_state() -> (AppState, i64, String, String, String, String) {
+        let app = test_state(std::path::Path::new("/nonexistent"));
+        let alice_id = auth::upsert_telegram_user(&app.db, 301, "alice").unwrap();
+        let bob_id = auth::upsert_telegram_user(&app.db, 302, "bob").unwrap();
+        let alice_cookie = auth::create_session(&app.db, alice_id, "alice-device", 168).unwrap();
+        let bob_cookie = auth::create_session(&app.db, bob_id, "bob-device", 168).unwrap();
+        (
+            app,
+            alice_id,
+            alice_cookie,
+            bob_cookie,
+            "alice-csrf".to_owned(),
+            "bob-csrf".to_owned(),
+        )
+    }
+
+    async fn create_session_via_api(app: &AppState, session: &str, csrf: &str) -> i64 {
+        let response = super::build_router(app)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/sessions")
+                    .header("content-type", "application/json")
+                    .header(
+                        "cookie",
+                        format!(
+                            "{}={session}; {}={csrf}",
+                            auth::SESSION_COOKIE,
+                            auth::CSRF_COOKIE
+                        ),
+                    )
+                    .header(auth::CSRF_HEADER, csrf)
+                    .body(Body::from(r#"{"display_name":"Research"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        body_json(response).await["id"].as_i64().unwrap()
+    }
+
+    async fn request_session(
+        app: &AppState,
+        session: &str,
+        csrf: &str,
+        method: &str,
+        path: &str,
+    ) -> Response {
+        super::build_router(app)
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(
+                        "cookie",
+                        format!(
+                            "{}={session}; {}={csrf}",
+                            auth::SESSION_COOKIE,
+                            auth::CSRF_COOKIE
+                        ),
+                    )
+                    .header(auth::CSRF_HEADER, csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn request_session_without_csrf(
+        app: &AppState,
+        session: &str,
+        method: &str,
+        path: &str,
+    ) -> Response {
+        super::build_router(app)
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("cookie", format!("{}={session}", auth::SESSION_COOKIE))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
     }
 
     fn test_config(static_dir: &std::path::Path) -> super::Config {
@@ -951,6 +1075,167 @@ mod tests {
         assert_eq!(bob_rows[0]["display_name"], "Bob One");
         assert_eq!(bob_rows[0]["status"], "ready");
         assert!(!bob_rows[0]["created_at"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_routes_require_authentication_and_owner_scope() {
+        let (app, alice_id, alice_cookie, bob_cookie, alice_csrf, bob_csrf) = session_test_state();
+        let unauthenticated = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        let unauthenticated_post = super::build_router(&app)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/sessions")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("{}=csrf-only", auth::CSRF_COOKIE))
+                    .header(auth::CSRF_HEADER, "csrf-only")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated_post.status(), StatusCode::UNAUTHORIZED);
+
+        let alice_session_id = create_session_via_api(&app, &alice_cookie, &alice_csrf).await;
+        let session_path = format!("/sessions/{alice_session_id}");
+        for (method, path) in vec![
+            ("GET", session_path.clone()),
+            ("POST", format!("{session_path}/start")),
+            ("POST", format!("{session_path}/stop")),
+            ("DELETE", session_path),
+        ] {
+            let response = request_session(&app, &bob_cookie, &bob_csrf, method, &path).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        let invalid_id = request_session(
+            &app,
+            &alice_cookie,
+            &alice_csrf,
+            "GET",
+            "/sessions/not-an-id",
+        )
+        .await;
+        assert_eq!(invalid_id.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(
+            app.browser_sessions
+                .get(alice_id, alice_session_id)
+                .await
+                .unwrap()
+                .status,
+            crate::persistence::BrowserSessionStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn session_routes_create_start_stop_and_delete_real_browser() {
+        let _guard = crate::browser::BROWSER_TEST_LOCK.lock().await;
+        let (app, alice_id, alice_cookie, _, alice_csrf, _) = session_test_state();
+        let session_id = create_session_via_api(&app, &alice_cookie, &alice_csrf).await;
+        let session_path = format!("/sessions/{session_id}");
+
+        let started = request_session(
+            &app,
+            &alice_cookie,
+            &alice_csrf,
+            "POST",
+            &format!("{session_path}/start"),
+        )
+        .await;
+        assert_eq!(started.status(), StatusCode::OK);
+        assert_eq!(body_json(started).await["status"], "running");
+
+        let stopped = request_session(
+            &app,
+            &alice_cookie,
+            &alice_csrf,
+            "POST",
+            &format!("{session_path}/stop"),
+        )
+        .await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+        assert_eq!(body_json(stopped).await["status"], "stopped");
+
+        let deleted =
+            request_session(&app, &alice_cookie, &alice_csrf, "DELETE", &session_path).await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert!(app
+            .browser_sessions
+            .get(alice_id, session_id)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn session_list_and_responses_expose_only_the_callers_public_metadata() {
+        let (app, _alice_id, alice_cookie, bob_cookie, alice_csrf, bob_csrf) = session_test_state();
+        let alice_id = create_session_via_api(&app, &alice_cookie, &alice_csrf).await;
+        let bob_id = create_session_via_api(&app, &bob_cookie, &bob_csrf).await;
+
+        let alice_rows =
+            body_json(request_session(&app, &alice_cookie, &alice_csrf, "GET", "/sessions").await)
+                .await;
+        assert_eq!(alice_rows.as_array().unwrap().len(), 1);
+        assert_eq!(alice_rows[0]["id"], alice_id);
+        assert_eq!(alice_rows[0]["display_name"], "Research");
+        assert_eq!(alice_rows[0]["status"], "stopped");
+        assert!(alice_rows[0]["created_at"].as_str().is_some());
+        assert!(alice_rows[0]["updated_at"].as_str().is_some());
+        assert!(alice_rows[0].get("user_id").is_none());
+        assert!(alice_rows[0].get("profile_storage_reference").is_none());
+        assert!(alice_rows[0].get("cdp_endpoint").is_none());
+
+        let bob_rows =
+            body_json(request_session(&app, &bob_cookie, &bob_csrf, "GET", "/sessions").await)
+                .await;
+        assert_eq!(bob_rows.as_array().unwrap().len(), 1);
+        assert_eq!(bob_rows[0]["id"], bob_id);
+
+        let detail_path = format!("/sessions/{alice_id}");
+        let detail =
+            body_json(request_session(&app, &alice_cookie, &alice_csrf, "GET", &detail_path).await)
+                .await;
+        assert_eq!(detail["id"], alice_id);
+        assert_eq!(detail["status"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn state_changing_session_routes_require_csrf() {
+        let (app, alice_id, alice_cookie, _, _, _) = session_test_state();
+        let session = app
+            .browser_sessions
+            .create(alice_id, "Research")
+            .await
+            .unwrap();
+        let session_path = format!("/sessions/{}", session.id);
+
+        for (method, path) in vec![
+            ("POST", "/sessions".to_owned()),
+            ("POST", format!("{session_path}/start")),
+            ("POST", format!("{session_path}/stop")),
+            ("DELETE", session_path),
+        ] {
+            let response = request_session_without_csrf(&app, &alice_cookie, method, &path).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+
+        assert_eq!(
+            app.browser_sessions
+                .get(alice_id, session.id)
+                .await
+                .unwrap()
+                .status,
+            crate::persistence::BrowserSessionStatus::Stopped
+        );
     }
 
     fn temp_db_dir(tag: &str) -> std::path::PathBuf {

@@ -8,14 +8,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::persistence::{BrowserSessionRecord, BrowserSessionStatus, Db};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::Handler;
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const BROWSER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+pub(crate) static BROWSER_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserError {
@@ -615,6 +623,146 @@ fn create_private_profile_directory(root: &Path, profile: &Path) -> io::Result<(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct CreateSessionRequest {
+    display_name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SessionResponse {
+    id: i64,
+    display_name: String,
+    status: BrowserSessionStatus,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<BrowserSessionRecord> for SessionResponse {
+    fn from(session: BrowserSessionRecord) -> Self {
+        Self {
+            id: session.id,
+            display_name: session.display_name,
+            status: session.status,
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SessionErrorResponse {
+    detail: &'static str,
+}
+
+fn session_error_response(error: BrowserSessionError) -> Response {
+    let (status, detail) = match error {
+        BrowserSessionError::NotFound => (StatusCode::NOT_FOUND, "browser session not found"),
+        BrowserSessionError::Conflict => (StatusCode::CONFLICT, "browser session state conflict"),
+        BrowserSessionError::CapacityReached => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "browser session capacity reached",
+        ),
+        BrowserSessionError::InvalidLimit | BrowserSessionError::Database(_) => {
+            tracing::error!("browser session database or configuration operation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "browser session operation failed",
+            )
+        }
+        BrowserSessionError::Browser(_) => {
+            tracing::error!("managed browser operation failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "managed browser operation failed",
+            )
+        }
+        BrowserSessionError::Filesystem(error) => {
+            tracing::error!(kind = ?error.kind(), "browser profile filesystem operation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "browser profile operation failed",
+            )
+        }
+    };
+    (status, Json(SessionErrorResponse { detail })).into_response()
+}
+
+pub(crate) async fn create_session(
+    State(app): State<crate::auth::AppState>,
+    user: crate::auth::AuthUser,
+    Json(request): Json<CreateSessionRequest>,
+) -> Response {
+    let display_name = request.display_name.as_deref().unwrap_or_default();
+    match app
+        .browser_sessions
+        .create(user.user_id, display_name)
+        .await
+    {
+        Ok(session) => (StatusCode::CREATED, Json(SessionResponse::from(session))).into_response(),
+        Err(error) => session_error_response(error),
+    }
+}
+
+pub(crate) async fn list_sessions(
+    State(app): State<crate::auth::AppState>,
+    user: crate::auth::AuthUser,
+) -> Response {
+    match app.browser_sessions.list(user.user_id).await {
+        Ok(sessions) => Json(
+            sessions
+                .into_iter()
+                .map(SessionResponse::from)
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(error) => session_error_response(error),
+    }
+}
+
+pub(crate) async fn get_session(
+    State(app): State<crate::auth::AppState>,
+    user: crate::auth::AuthUser,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match app.browser_sessions.get(user.user_id, id).await {
+        Ok(session) => Json(SessionResponse::from(session)).into_response(),
+        Err(error) => session_error_response(error),
+    }
+}
+
+pub(crate) async fn start_session(
+    State(app): State<crate::auth::AppState>,
+    user: crate::auth::AuthUser,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match app.browser_sessions.start(user.user_id, id).await {
+        Ok(session) => Json(SessionResponse::from(session)).into_response(),
+        Err(error) => session_error_response(error),
+    }
+}
+
+pub(crate) async fn stop_session(
+    State(app): State<crate::auth::AppState>,
+    user: crate::auth::AuthUser,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match app.browser_sessions.stop(user.user_id, id).await {
+        Ok(session) => Json(SessionResponse::from(session)).into_response(),
+        Err(error) => session_error_response(error),
+    }
+}
+
+pub(crate) async fn delete_session(
+    State(app): State<crate::auth::AppState>,
+    user: crate::auth::AuthUser,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match app.browser_sessions.delete(user.user_id, id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => session_error_response(error),
+    }
+}
+
 async fn drive_handler(
     mut handler: Handler,
     termination_sender: watch::Sender<Option<Result<(), BrowserError>>>,
@@ -636,8 +784,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-    static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn temporary_profile(tag: &str) -> PathBuf {
         let nonce = SystemTime::now()
