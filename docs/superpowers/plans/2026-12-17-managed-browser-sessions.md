@@ -219,9 +219,9 @@ Verification:
 - Modify: `src/persistence.rs` only if a focused SQL operation is missing
 
 **Interfaces:**
-- Produces `BrowserSessionManager::new(db: Arc<Db>, profile_root: PathBuf, max_sessions: u32) -> Result<Self, BrowserSessionError>`.
+- Produces `BrowserSessionManager::new(db: Arc<Db>, profile_root: PathBuf, max_sessions: u32) -> Result<Self, BrowserSessionError>`. `profile_root` is the database parent joined with `browser-profiles`.
 - Adds async methods `create(user_id, display_name) -> Result<BrowserSessionRecord, BrowserSessionError>`, `list(user_id) -> Result<Vec<BrowserSessionRecord>, BrowserSessionError>`, `get(user_id, id) -> Result<BrowserSessionRecord, BrowserSessionError>`, `start(user_id, id) -> Result<BrowserSessionRecord, BrowserSessionError>`, `stop(user_id, id) -> Result<BrowserSessionRecord, BrowserSessionError>`, `delete(user_id, id) -> Result<(), BrowserSessionError>`, and `shutdown() -> Result<(), BrowserSessionError>`.
-- Adds a `#[cfg(test)]` helper that kills one managed browser process so the real crash monitor can be tested without introducing a fake browser.
+- Adds `#[cfg(test)]` helpers that kill a managed browser process or abort its CDP handler so the real crash monitor can be tested without a fake browser.
 - `profile_reference(user_id, id)` returns the relative value `browser-profiles/{user_id}/{id}`. The filesystem path is always derived from the configured root and integer IDs, never from a request.
 - A private `profile_path(user_id, id)` derives the concrete directory and is directly testable from the module's child test module.
 - Errors distinguish `NotFound`, `Conflict`, `CapacityReached`, and internal launch, close, and filesystem failures.
@@ -245,7 +245,7 @@ async fn manager_with_capacity(
     max_sessions: u32,
 ) -> (BrowserSessionManager, Arc<Db>) {
     let db = browser_test_db();
-    let profile_root = temporary_profile("manager");
+    let profile_root = temporary_profile("manager").join("browser-profiles");
     let manager =
         BrowserSessionManager::new(db.clone(), profile_root, max_sessions).unwrap();
     (manager, db)
@@ -278,6 +278,8 @@ Add a capacity test with `max_sessions = 1`: start two different sessions concur
 
 Add `unexpected_browser_exit_marks_crashed_and_releases_capacity`: start a real session, use the test-only process-kill helper, wait under a five-second timeout for the persisted state to become `Crashed`, then prove another session can start with capacity one.
 
+Add `unexpected_handler_exit_kills_browser_and_releases_capacity`: start a real session, abort only its CDP handler through the test-only helper, wait for `Crashed`, assert the Chromium child exited, then prove another session can start with capacity one.
+
 Add `profile_creation_failure_sets_failed_and_releases_capacity`: create a session, make its derived profile path a regular file, assert start returns the typed filesystem failure and the row is `Failed`, then create a second session with a different valid profile path and prove it can start with the same one-slot manager.
 
 - [ ] **Step 2: Run manager tests and verify the expected red**
@@ -289,16 +291,16 @@ Expected: compile failure because the manager type and methods are not defined.
 
 Use a Tokio semaphore with one owned permit per live Chromium process. First return the current record for an already running session; then acquire a permit before changing an eligible row to `starting`. Return `CapacityReached` without a database state change when full. Use conditional SQLite transitions so competing starts cannot both reserve the same session. Store live runtime handles in a Tokio-protected map keyed by session ID, but do not hold the SQLite mutex or map lock across browser launch/close awaits.
 
-On launch success, insert the runtime while the row remains `starting`, conditionally transition `starting` to `running`, then start the monitor before returning. This ordering prevents a stop request from seeing `running` before the runtime is available. On launch failure, persist `failed` and release the permit. The runtime's handler task publishes its terminal result through a Tokio watch channel. A manager monitor waits on that channel, conditionally changes `running` to `crashed`, and owns the semaphore permit so the permit is released when the handler ends. The monitor checks an already-published result before waiting so an immediate crash is not missed. A normal stop marks `stopping` before closing, so the monitor does not misclassify an expected exit. Retain a crashed runtime handle for cleanup; stop or delete closes it, and a subsequent start removes it before relaunching. Repeated start on `running` and stop on `stopped` return the current record without creating another process.
+On launch success, insert the runtime while the row remains `starting`, conditionally transition `starting` to `running`, then start the monitor before returning. This ordering prevents a stop request from seeing `running` before the runtime is available. On launch failure, persist `failed` and release the permit. The runtime's handler task publishes its terminal result through a Tokio watch channel. A manager monitor waits on that channel, conditionally transitions `running` to `stopping`, kills any still-live browser child, then transitions to `crashed` and releases the semaphore permit. The monitor checks an already-published result before waiting so an immediate crash is not missed. A normal stop marks `stopping` before closing, so the monitor does not misclassify an expected exit. Retain a crashed runtime handle for cleanup; stop or delete closes it, and a subsequent start removes it before relaunching. Repeated start on `running` and stop on `stopped` return the current record without creating another process.
 
 If profile-directory creation fails before launch, persist `failed` and release the permit. Do not include the path or OS error text in the HTTP response.
 
-Build the profile at `<database-parent>/browser-profiles/<user_id>/<session_id>`. Store only its relative reference. Before deletion, derive the directory from IDs, verify it is beneath the canonical profile root, stop the browser, remove the directory, then delete the owner-scoped row. If removal fails, keep the stopped row.
+Build the profile at `<database-parent>/browser-profiles/<user_id>/<session_id>`. Store only its relative reference. Before deletion, derive the directory from IDs, verify it is beneath the canonical `profile_root`, stop the browser, remove the directory, then delete the owner-scoped row. If removal fails, keep the stopped row.
 
-- [ ] **Step 4: Run manager and persistence tests**
+- [ ] **Step 4: Run the complete backend library test suite**
 
-Run: `cargo test browser::tests -- --nocapture`
-Expected: real Chrome lifecycle, profile isolation, profile persistence, capacity, and duplicate-start tests pass.
+Run: `cargo test --lib`
+Expected: all real Chrome lifecycle, profile isolation/persistence, capacity, owner-scoped persistence, and existing backend tests pass.
 
 - [ ] **Step 5: Commit the session manager**
 
@@ -310,7 +312,7 @@ Changes:
 - Enforce owner-scoped transitions and the configured running-session limit.
 
 Verification:
-- `cargo test browser::tests -- --nocapture`: passed
+- `cargo test --lib`: passed
 ```
 
 ### Task 4: Expose authenticated session lifecycle routes
@@ -399,7 +401,7 @@ Verification:
 - Modify: `src/persistence.rs`
 
 **Interfaces:**
-- `run` constructs the manager from the migrated database, a profile root adjacent to `XBA_DB_PATH`, and `max_browser_sessions`.
+- `run` constructs the manager from the migrated database, `XBA_DB_PATH`'s parent joined with `browser-profiles`, and `max_browser_sessions`.
 - Configuration rejects `XBA_MAX_BROWSER_SESSIONS=0` with an error naming the variable.
 - `BrowserSessionManager::recover()` marks persisted `starting`, `running`, or `stopping` rows as `failed`, and legacy `ready` rows as `stopped`, before accepting requests.
 - After Axum graceful shutdown completes, `run` calls `BrowserSessionManager::shutdown()` to close each browser and persist `stopped`.
@@ -415,7 +417,7 @@ Expected: the first test fails because zero is accepted and the second fails bec
 
 - [ ] **Step 3: Wire manager startup and shutdown**
 
-Reject zero during `config_from_pairs`. Derive the profile root from `config.db_path.parent()` (use the current directory when the path has no parent). Construct `AppState.browser_sessions`, run recovery before serving requests, and call manager shutdown after `axum::serve(...).with_graceful_shutdown(...)` returns. Continue closing every live browser even if one close fails; return or log the first safe error after all cleanup attempts.
+Reject zero during `config_from_pairs`. Derive the profile root as `config.db_path.parent().unwrap_or(".").join("browser-profiles")`. Construct `AppState.browser_sessions`, run recovery before serving requests, and call manager shutdown after `axum::serve(...).with_graceful_shutdown(...)` returns. Continue closing every live browser even if one close fails; return or log the first safe error after all cleanup attempts.
 
 - [ ] **Step 4: Run startup and shutdown tests**
 
