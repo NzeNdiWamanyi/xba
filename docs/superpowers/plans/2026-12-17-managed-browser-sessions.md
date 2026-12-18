@@ -24,10 +24,10 @@
 
 ## Review Focus
 
-- Two simultaneous starts for one row, or many starts at the global limit, must not create duplicate or over-capacity browsers. Task 3 tests a racing start for one session and two sessions competing for a one-slot manager.
+- Two simultaneous starts for one row, starts at the global limit, or a delete racing with start must not create duplicate/orphaned or over-capacity browsers. Task 3 tests same-session and capacity contention plus a delete reservation that blocks a new start.
 - A caller guessing another user's integer ID must not read, start, stop, or delete that session. Task 4 covers each route with two authenticated users and asserts the other user's row is unchanged.
-- A handler error or process exit during startup, running, or stop must not leave a permanently running row or consume a capacity permit. Tasks 1 and 3 exercise handler termination, failed launch, and stop fallback with a real process.
-- Profile paths must not be client-controlled, and cleanup must not escape the server-owned root. Tasks 2 and 3 assert generated references and deletion behavior using temporary directories.
+- A handler error or process exit during startup, running, or stop must not leave a permanently running row or consume/release a capacity permit before process cleanup. Tasks 1 and 3 exercise handler termination during stop, failed kill cleanup, failed launch, and stop fallback with a real process.
+- Profile paths must not be client-controlled, symlink components must not redirect writes, and cleanup must not escape the server-owned root. Tasks 2 and 3 assert generated references, symlink rejection, and deletion behavior using temporary directories.
 - A graceful service restart must stop child processes, preserve profiles, and reconcile stale persisted states. Task 5 verifies manager shutdown and recovery using file-backed SQLite.
 
 ---
@@ -41,6 +41,8 @@
 
 **Interfaces:**
 - Produces `BrowserRuntime::launch(profile_dir: &Path) -> Result<BrowserRuntime, BrowserError>`.
+- Uses a 30-second total launch deadline that covers Chromiumoxide's DevTools WebSocket connection, not only its built-in URL-discovery timeout.
+- Bounds the entire Chromiumoxide launch, including the DevTools WebSocket connection, and aborts/awaits its task on timeout so the spawned child is killed.
 - Produces `BrowserRuntime::close(&mut self) -> Result<(), BrowserError>`.
 - Keeps `close_with_timeout(&mut self, Duration)` private so tests can exercise the forced-kill path with a real child and production uses a fixed bounded timeout.
 - Defines `BrowserError` variants for launch, handler, timeout, and close failures; public HTTP responses never include the underlying browser output.
@@ -103,6 +105,8 @@ Also add `runtime_profiles_isolate_and_persist_cookies`: launch profile A, set a
 
 Add `runtime_close_timeout_kills_and_reaps_chromium`: launch a real browser, call the private close helper with a zero-duration timeout, assert it returns successfully after Chromiumoxide's `kill` and child `wait`, and assert `Browser::try_wait()` reports the child exited.
 
+Add Linux-only `launch_timeout_kills_child_when_websocket_connect_stalls`: use a test-only executable that emits a DevTools WebSocket URL, accept the TCP connection without completing the handshake, start with a short deadline, and verify the launch times out and the child PID exits. This fake executable is only a failure fixture; successful browser acceptance tests use real Chrome.
+
 - [ ] **Step 2: Run the new test and verify the expected red**
 
 Run: `cargo test runtime_launches_and_closes_chromium_with_its_profile -- --nocapture`
@@ -120,7 +124,7 @@ pub struct BrowserRuntime {
 }
 ```
 
-Build the browser config with `user_data_dir(profile_dir)`, launch using `Browser::launch`, and continuously poll the returned `Handler` with `futures::StreamExt`. Publish the terminal handler result through the watch channel. On close, call `Browser::close`, wait for the child to exit, and join the handler task under a bounded timeout. If graceful close fails, call Chromiumoxide's `Browser::kill`, await the child and handler, and treat the expected websocket reset as a successful close only after the child is confirmed exited. Return a shutdown error if kill, child wait, or handler join fails. Convert errors to a typed internal error without copying browser stderr into API-facing messages.
+Build the browser config with `user_data_dir(profile_dir)`, launch using `Browser::launch` inside a 30-second Tokio timeout that covers the entire CDP connection, and abort/await that task on timeout. Chromiumoxide's child uses `kill_on_drop`; the Linux failure fixture verifies that the PID exits when WebSocket setup stalls. Continuously poll the returned `Handler` with `futures::StreamExt` and publish its terminal result through the watch channel. On close, call `Browser::close`, wait for the child to exit, and join the handler task under a bounded timeout. If graceful close fails, call Chromiumoxide's `Browser::kill`, await the child and handler, and treat the expected websocket reset as a successful close only after the child is confirmed exited. Return a shutdown error if kill, child wait, or handler join fails. Convert errors to a typed internal error without copying browser stderr into API-facing messages.
 
 - [ ] **Step 4: Run all real-browser runtime tests**
 
@@ -280,7 +284,13 @@ Add `unexpected_browser_exit_marks_crashed_and_releases_capacity`: start a real 
 
 Add `unexpected_handler_exit_kills_browser_and_releases_capacity`: start a real session, abort only its CDP handler through the test-only helper, wait for `Crashed`, assert the Chromium child exited, then prove another session can start with capacity one.
 
+Add `handler_exit_during_stop_keeps_capacity_until_child_is_reaped`: place a live row in `stopping`, abort its real handler, wait for the monitor to finish, and assert a second start still gets `CapacityReached` until the first session is stopped and its child is reaped.
+
+Add `failed_browser_kill_keeps_capacity_reserved`: set up a row in `stopping` with a held semaphore permit, run the unexpected-exit finalizer with a simulated kill error, assert the row is `failed`, and prove the permit remains held for a later stop retry.
+
 Add `profile_creation_failure_sets_failed_and_releases_capacity`: create a session, make its derived profile path a regular file, assert start returns the typed filesystem failure and the row is `Failed`, then create a second session with a different valid profile path and prove it can start with the same one-slot manager.
+
+Add `delete_reservation_blocks_a_new_start_before_cleanup`: reserve a stopped row for deletion, assert it becomes `Stopping`, and prove a concurrent `start` returns `Conflict`. Add a Unix-only helper test with symlinks at the profile root, user-directory, and session-directory components; assert profile creation rejects each and writes nothing outside the root.
 
 - [ ] **Step 2: Run manager tests and verify the expected red**
 
@@ -289,13 +299,13 @@ Expected: compile failure because the manager type and methods are not defined.
 
 - [ ] **Step 3: Implement manager state transitions**
 
-Use a Tokio semaphore with one owned permit per live Chromium process. First return the current record for an already running session; then acquire a permit before changing an eligible row to `starting`. Return `CapacityReached` without a database state change when full. Use conditional SQLite transitions so competing starts cannot both reserve the same session. Store live runtime handles in a Tokio-protected map keyed by session ID, but do not hold the SQLite mutex or map lock across browser launch/close awaits.
+Use a Tokio semaphore with one shared owned permit per live Chromium process. First return the current record for an already running session; then acquire a permit before changing an eligible row to `starting`. Return `CapacityReached` without a database state change when full. Use conditional SQLite transitions so competing starts cannot both reserve the same session. Store live runtime handles in a Tokio-protected map keyed by session ID, but do not hold the SQLite mutex or map lock across browser launch/close awaits.
 
-On launch success, insert the runtime while the row remains `starting`, conditionally transition `starting` to `running`, then start the monitor before returning. This ordering prevents a stop request from seeing `running` before the runtime is available. On launch failure, persist `failed` and release the permit. The runtime's handler task publishes its terminal result through a Tokio watch channel. A manager monitor waits on that channel, conditionally transitions `running` to `stopping`, kills any still-live browser child, then transitions to `crashed` and releases the semaphore permit. The monitor checks an already-published result before waiting so an immediate crash is not missed. A normal stop marks `stopping` before closing, so the monitor does not misclassify an expected exit. Retain a crashed runtime handle for cleanup; stop or delete closes it, and a subsequent start removes it before relaunching. Repeated start on `running` and stop on `stopped` return the current record without creating another process.
+On launch success, insert the runtime while the row remains `starting`, conditionally transition `starting` to `running`, then start the monitor before returning. This ordering prevents a stop request from seeing `running` before the runtime is available. On launch failure, persist `failed` and release the permit. The runtime's handler task publishes its terminal result through a Tokio watch channel. A manager monitor waits on that channel, conditionally transitions `running` to `stopping`, kills any still-live browser child, then transitions to `crashed` and releases the semaphore permit only after the child is reaped. A shared permit lease remains with the managed session when the row is already `stopping` or kill fails; the stop/delete path releases it only after successful child cleanup. The monitor checks an already-published result before waiting so an immediate crash is not missed. Retain a crashed or failed runtime handle for cleanup and retry; a subsequent start removes it through stop before relaunching. Repeated start on `running` and stop on `stopped` return the current record without creating another process.
 
 If profile-directory creation fails before launch, persist `failed` and release the permit. Do not include the path or OS error text in the HTTP response.
 
-Build the profile at `<database-parent>/browser-profiles/<user_id>/<session_id>`. Store only its relative reference. Before deletion, derive the directory from IDs, verify it is beneath the canonical `profile_root`, stop the browser, remove the directory, then delete the owner-scoped row. If removal fails, keep the stopped row.
+Before deletion, conditionally transition any stable state to `stopping` as a reservation. This blocks start and other delete/stop operations while cleanup is in progress. Close and reap any live browser, then remove the server-derived profile at `<database-parent>/browser-profiles/<user_id>/<session_id>` only after verifying it is beneath the canonical `profile_root`. Finally delete the owner-scoped row. If profile cleanup fails, restore `stopped` and retain the row.
 
 - [ ] **Step 4: Run the complete backend library test suite**
 

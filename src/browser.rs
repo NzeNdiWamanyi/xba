@@ -16,11 +16,12 @@ use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::Handler;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, watch, Mutex, Semaphore};
+use tokio::sync::{oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const BROWSER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const BROWSER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 pub(crate) static BROWSER_TEST_LOCK: Mutex<()> = Mutex::const_new(());
@@ -63,9 +64,28 @@ impl BrowserRuntime {
         let config = config_builder
             .build()
             .map_err(|error| BrowserError::Launch(error.to_string()))?;
-        let (browser, handler) = Browser::launch(config)
-            .await
-            .map_err(|error| BrowserError::Launch(error.to_string()))?;
+        Self::launch_with_config(config, BROWSER_LAUNCH_TIMEOUT).await
+    }
+
+    async fn launch_with_config(
+        config: BrowserConfig,
+        duration: Duration,
+    ) -> Result<Self, BrowserError> {
+        let mut launch = tokio::spawn(async move { Browser::launch(config).await });
+        let launched = match timeout(duration, &mut launch).await {
+            Ok(result) => result.map_err(|error| {
+                BrowserError::Launch(format!("Chromium launch task failed: {error}"))
+            })?,
+            Err(_) => {
+                launch.abort();
+                let _ = launch.await;
+                return Err(BrowserError::Launch(
+                    "Chromium launch exceeded its deadline".to_owned(),
+                ));
+            }
+        };
+        let (browser, handler) =
+            launched.map_err(|error| BrowserError::Launch(error.to_string()))?;
         let (termination_sender, termination) = watch::channel(None);
         let handler = tokio::spawn(drive_handler(handler, termination_sender));
 
@@ -190,6 +210,7 @@ struct ManagedSession {
     user_id: i64,
     runtime: Arc<Mutex<BrowserRuntime>>,
     monitor: JoinHandle<()>,
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
 }
 
 /// Owns durable session operations and the live browser processes.
@@ -211,6 +232,7 @@ impl BrowserSessionManager {
             return Err(BrowserSessionError::InvalidLimit);
         }
 
+        let profile_root = canonical_profile_root(&profile_root)?;
         Ok(Self {
             db,
             profile_root,
@@ -275,6 +297,7 @@ impl BrowserSessionManager {
             self.sessions.lock().await.insert(id, managed);
             return close_result.map_err(Into::into);
         }
+        managed.permit.lock().await.take();
         managed.monitor.await.map_err(|error| {
             BrowserSessionError::Browser(BrowserError::Shutdown(error.to_string()))
         })?;
@@ -352,6 +375,8 @@ impl BrowserSessionManager {
 
         let runtime = Arc::new(Mutex::new(runtime));
         let monitor_runtime = runtime.clone();
+        let permit = Arc::new(Mutex::new(Some(permit)));
+        let monitor_permit = permit.clone();
         let termination = runtime.lock().await.termination.clone();
         let database = self.db.clone();
         let (monitor_ready, monitor_start) = oneshot::channel();
@@ -378,33 +403,49 @@ impl BrowserSessionManager {
                         None,
                     );
                     match stopping {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            drop(permit);
-                            return;
+                        Ok(Some(_)) => {
+                            let expected = [BrowserSessionStatus::Stopping];
+                            let kill_result = monitor_runtime.lock().await.kill_browser().await;
+                            if let Err(error) = &kill_result {
+                                tracing::error!(session_id = id, error = %error, "unexpected browser exit cleanup failed");
+                            }
+                            if let Err(error) = finish_unexpected_exit(
+                                &database,
+                                id,
+                                user_id,
+                                &expected,
+                                &monitor_permit,
+                                kill_result,
+                            )
+                            .await
+                            {
+                                tracing::error!(session_id = id, error = %error, "browser crash state update failed");
+                            }
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             tracing::error!(session_id = id, error = %error, "browser crash state update failed");
+                            let expected = [
+                                BrowserSessionStatus::Running,
+                                BrowserSessionStatus::Stopping,
+                            ];
+                            let kill_result = monitor_runtime.lock().await.kill_browser().await;
+                            if let Err(error) = &kill_result {
+                                tracing::error!(session_id = id, error = %error, "unexpected browser exit cleanup failed");
+                            }
+                            if let Err(error) = finish_unexpected_exit(
+                                &database,
+                                id,
+                                user_id,
+                                &expected,
+                                &monitor_permit,
+                                kill_result,
+                            )
+                            .await
+                            {
+                                tracing::error!(session_id = id, error = %error, "browser crash state update failed");
+                            }
                         }
-                    }
-
-                    let kill_result = monitor_runtime.lock().await.kill_browser().await;
-                    let next_status = if kill_result.is_ok() {
-                        BrowserSessionStatus::Crashed
-                    } else {
-                        if let Err(error) = kill_result {
-                            tracing::error!(session_id = id, error = %error, "unexpected browser exit cleanup failed");
-                        }
-                        BrowserSessionStatus::Failed
-                    };
-                    if let Err(error) = database.transition_browser_session(
-                        id,
-                        user_id,
-                        &[BrowserSessionStatus::Stopping],
-                        next_status,
-                        None,
-                    ) {
-                        tracing::error!(session_id = id, error = %error, "browser crash state update failed");
                     }
                 }
                 Ok(_) => {}
@@ -412,7 +453,6 @@ impl BrowserSessionManager {
                     tracing::error!(session_id = id, error = %error, "browser crash status lookup failed");
                 }
             }
-            drop(permit);
         });
 
         {
@@ -422,6 +462,7 @@ impl BrowserSessionManager {
                 drop(monitor_ready);
                 let _ = runtime.lock().await.close().await;
                 let _ = monitor.await;
+                permit.lock().await.take();
                 return Err(BrowserSessionError::Conflict);
             }
             sessions.insert(
@@ -430,6 +471,7 @@ impl BrowserSessionManager {
                     user_id,
                     runtime: runtime.clone(),
                     monitor,
+                    permit: permit.clone(),
                 },
             );
         }
@@ -513,6 +555,7 @@ impl BrowserSessionManager {
                 self.sessions.lock().await.insert(id, managed);
                 return Err(BrowserSessionError::Browser(error));
             }
+            managed.permit.lock().await.take();
             managed.monitor.await.map_err(|error| {
                 BrowserSessionError::Browser(BrowserError::Shutdown(error.to_string()))
             })?;
@@ -529,27 +572,85 @@ impl BrowserSessionManager {
             .ok_or(BrowserSessionError::Conflict)
     }
 
+    async fn reserve_delete(
+        &self,
+        user_id: i64,
+        id: i64,
+    ) -> Result<BrowserSessionRecord, BrowserSessionError> {
+        loop {
+            let current = self.get(user_id, id).await?;
+            if matches!(
+                current.status,
+                BrowserSessionStatus::Starting | BrowserSessionStatus::Stopping
+            ) {
+                return Err(BrowserSessionError::Conflict);
+            }
+            if let Some(reserved) = self.db.transition_browser_session(
+                id,
+                user_id,
+                &[current.status],
+                BrowserSessionStatus::Stopping,
+                None,
+            )? {
+                return Ok(reserved);
+            }
+        }
+    }
+
     pub async fn delete(&self, user_id: i64, id: i64) -> Result<(), BrowserSessionError> {
-        let session = self.get(user_id, id).await?;
-        if session.status != BrowserSessionStatus::Stopped {
-            self.stop(user_id, id).await?;
+        self.reserve_delete(user_id, id).await?;
+        if let Err(error) = self.close_managed_session(id).await {
+            let _ = self.db.transition_browser_session(
+                id,
+                user_id,
+                &[BrowserSessionStatus::Stopping],
+                BrowserSessionStatus::Failed,
+                None,
+            );
+            return Err(error);
         }
 
         let profile_path = self.profile_path(user_id, id);
-        if profile_path.exists() {
-            let profile_root = self.profile_root.canonicalize()?;
-            let canonical_path = profile_path.canonicalize()?;
-            if !canonical_path.starts_with(&profile_root) {
-                return Err(BrowserSessionError::Filesystem(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "browser profile path escapes its root",
-                )));
+        let cleanup_result = (|| match std::fs::symlink_metadata(&profile_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "browser profile path is a symlink",
+            )),
+            Ok(_) => {
+                let profile_root = self.profile_root.canonicalize()?;
+                let canonical_path = profile_path.canonicalize()?;
+                if !canonical_path.starts_with(&profile_root) {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "browser profile path escapes its root",
+                    ))
+                } else {
+                    std::fs::remove_dir_all(&profile_path)
+                }
             }
-            std::fs::remove_dir_all(profile_path)?;
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        })();
+        if let Err(error) = cleanup_result {
+            let _ = self.db.transition_browser_session(
+                id,
+                user_id,
+                &[BrowserSessionStatus::Stopping],
+                BrowserSessionStatus::Stopped,
+                None,
+            );
+            return Err(BrowserSessionError::Filesystem(error));
         }
         if self.db.delete_browser_session(id, user_id)? {
             Ok(())
         } else {
+            let _ = self.db.transition_browser_session(
+                id,
+                user_id,
+                &[BrowserSessionStatus::Stopping],
+                BrowserSessionStatus::Stopped,
+                None,
+            );
             Err(BrowserSessionError::NotFound)
         }
     }
@@ -611,23 +712,126 @@ impl BrowserSessionManager {
 }
 
 fn create_private_profile_directory(root: &Path, profile: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(profile)?;
+    let relative = profile.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "browser profile path is outside its root",
+        )
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "browser profile path must be below its root",
+        ));
+    }
+
+    let mut current = root.to_path_buf();
+    ensure_private_directory(&current)?;
+    for component in relative.components() {
+        let std::path::Component::Normal(component) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "browser profile path contains an invalid component",
+            ));
+        };
+        current.push(component);
+        ensure_private_directory(&current)?;
+    }
+    Ok(())
+}
+
+fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_private_directory(path)?;
+            std::fs::symlink_metadata(path)?
+        }
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "symlink in browser profile path",
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "non-directory in browser profile path",
+        ));
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-
-        let user_directory = profile.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "profile path has no user directory",
-            )
-        })?;
-        let directories = [root, user_directory, profile];
-        for directory in directories {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}
+
+fn canonical_profile_root(profile_root: &Path) -> io::Result<PathBuf> {
+    let name = profile_root.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "browser profile root must have a directory name",
+        )
+    })?;
+    let parent = profile_root
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?;
+    let canonical_root = parent.join(name);
+
+    match std::fs::symlink_metadata(&canonical_root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "browser profile root cannot be a symlink",
+        )),
+        Ok(metadata) if !metadata.is_dir() => Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "browser profile root must be a directory",
+        )),
+        Ok(_) => Ok(canonical_root),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(canonical_root),
+        Err(error) => Err(error),
+    }
+}
+
+async fn finish_unexpected_exit(
+    database: &Db,
+    id: i64,
+    user_id: i64,
+    expected: &[BrowserSessionStatus],
+    permit: &Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    kill_result: Result<(), BrowserError>,
+) -> Result<(), BrowserSessionError> {
+    let next_status = if kill_result.is_ok() {
+        BrowserSessionStatus::Crashed
+    } else {
+        BrowserSessionStatus::Failed
+    };
+    let transition_result =
+        database.transition_browser_session(id, user_id, expected, next_status, None);
+    if kill_result.is_ok() {
+        permit.lock().await.take();
+    }
+    transition_result.map(|_| ()).map_err(Into::into)
 }
 
 #[derive(Deserialize)]
@@ -789,6 +993,7 @@ mod tests {
     use super::*;
     use crate::persistence::{BrowserSessionStatus, Db};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -892,6 +1097,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(profile);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn launch_timeout_kills_child_when_websocket_connect_stalls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = BROWSER_TEST_LOCK.lock().await;
+        let root = temporary_profile("stalled-connect");
+        std::fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-chrome");
+        let pid_file = root.join("child.pid");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_by_server = accepted.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            accepted_by_server.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(stream);
+        });
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nprintf '%s\\n' 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\nexec sleep 60\n",
+            pid_file.display()
+        );
+        std::fs::write(&executable, script).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = BrowserConfig::with_executable(&executable);
+        config.user_data_dir = Some(root.join("profile"));
+
+        let launch_started = Instant::now();
+        let launch_result =
+            BrowserRuntime::launch_with_config(config, Duration::from_millis(500)).await;
+        let launch_time = launch_started.elapsed();
+        let websocket_was_reached = accepted.load(Ordering::SeqCst);
+        let pid = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok());
+        let process_reaped = if let Some(pid) = pid {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while Path::new(&format!("/proc/{pid}")).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        } else {
+            false
+        };
+
+        server.abort();
+        let _ = server.await;
+        if !process_reaped {
+            if let Some(pid) = pid {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(matches!(launch_result, Err(BrowserError::Launch(_))));
+        assert!(
+            launch_time < Duration::from_secs(3),
+            "stalled WebSocket launch exceeded the outer deadline: {launch_time:?}"
+        );
+        assert!(
+            websocket_was_reached,
+            "test server did not accept a CDP WebSocket"
+        );
+        assert!(
+            process_reaped,
+            "timed out launch left its browser child alive"
+        );
+    }
+
     fn browser_test_db() -> Arc<Db> {
         let db = Arc::new(Db::open_in_memory().unwrap());
         db.migrate().unwrap();
@@ -910,7 +1190,9 @@ mod tests {
 
     async fn manager_with_capacity(max_sessions: u32) -> (BrowserSessionManager, Arc<Db>) {
         let db = browser_test_db();
-        let profile_root = temporary_profile("manager").join("browser-profiles");
+        let data_root = temporary_profile("manager");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let profile_root = data_root.join("browser-profiles");
         let manager = BrowserSessionManager::new(db.clone(), profile_root, max_sessions).unwrap();
         (manager, db)
     }
@@ -935,10 +1217,34 @@ mod tests {
 
         let restarted = manager.start(user_id, created.id).await.unwrap();
         assert_eq!(restarted.status, BrowserSessionStatus::Running);
-        manager.stop(user_id, created.id).await.unwrap();
         manager.delete(user_id, created.id).await.unwrap();
         assert!(!profile_path.exists());
         assert!(manager.get(user_id, created.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_reservation_blocks_a_new_start_before_cleanup() {
+        let (manager, db) = manager_with_capacity(1).await;
+        let user_id = insert_browser_user(&db, 212, "alice");
+        let session = manager.create(user_id, "Delete race").await.unwrap();
+
+        let reserved = manager.reserve_delete(user_id, session.id).await.unwrap();
+        assert_eq!(reserved.status, BrowserSessionStatus::Stopping);
+        assert!(matches!(
+            manager.start(user_id, session.id).await,
+            Err(BrowserSessionError::Conflict)
+        ));
+
+        db.transition_browser_session(
+            session.id,
+            user_id,
+            &[BrowserSessionStatus::Stopping],
+            BrowserSessionStatus::Stopped,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        manager.delete(user_id, session.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -1023,6 +1329,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handler_exit_during_stop_keeps_capacity_until_child_is_reaped() {
+        let _guard = BROWSER_TEST_LOCK.lock().await;
+        let (manager, db) = manager_with_capacity(1).await;
+        let user_id = insert_browser_user(&db, 210, "alice");
+        let stopping = manager.create(user_id, "Stopping").await.unwrap();
+        let next = manager.create(user_id, "Next").await.unwrap();
+        manager.start(user_id, stopping.id).await.unwrap();
+        db.transition_browser_session(
+            stopping.id,
+            user_id,
+            &[BrowserSessionStatus::Running],
+            BrowserSessionStatus::Stopping,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        manager
+            .abort_handler_for_test(user_id, stopping.id)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let finished = manager
+                    .sessions
+                    .lock()
+                    .await
+                    .get(&stopping.id)
+                    .unwrap()
+                    .monitor
+                    .is_finished();
+                if finished {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let next_start = manager.start(user_id, next.id).await;
+        let capacity_remained_held =
+            matches!(next_start, Err(BrowserSessionError::CapacityReached));
+        let next_started = next_start.is_ok();
+
+        db.transition_browser_session(
+            stopping.id,
+            user_id,
+            &[BrowserSessionStatus::Stopping],
+            BrowserSessionStatus::Running,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        manager.stop(user_id, stopping.id).await.unwrap();
+        if next_started {
+            manager.stop(user_id, next.id).await.unwrap();
+        }
+        if capacity_remained_held {
+            manager.start(user_id, next.id).await.unwrap();
+            manager.stop(user_id, next.id).await.unwrap();
+        }
+        manager.delete(user_id, stopping.id).await.unwrap();
+        manager.delete(user_id, next.id).await.unwrap();
+        assert!(
+            capacity_remained_held,
+            "handler termination during stopping must not release capacity before child cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_browser_kill_keeps_capacity_reserved() {
+        let (manager, db) = manager_with_capacity(1).await;
+        let user_id = insert_browser_user(&db, 211, "alice");
+        let session = manager.create(user_id, "Failed cleanup").await.unwrap();
+        db.transition_browser_session(
+            session.id,
+            user_id,
+            &[BrowserSessionStatus::Stopped],
+            BrowserSessionStatus::Stopping,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let permit = Arc::new(Mutex::new(Some(
+            manager.capacity.clone().try_acquire_owned().unwrap(),
+        )));
+        let expected = [BrowserSessionStatus::Stopping];
+        finish_unexpected_exit(
+            &db,
+            session.id,
+            user_id,
+            &expected,
+            &permit,
+            Err(BrowserError::Shutdown("simulated kill failure".to_owned())),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            manager.get(user_id, session.id).await.unwrap().status,
+            BrowserSessionStatus::Failed
+        );
+        assert!(manager.capacity.clone().try_acquire_owned().is_err());
+        permit.lock().await.take();
+    }
+
+    #[tokio::test]
     async fn unexpected_handler_exit_kills_browser_and_releases_capacity() {
         let _guard = BROWSER_TEST_LOCK.lock().await;
         let (manager, db) = manager_with_capacity(1).await;
@@ -1097,6 +1512,70 @@ mod tests {
         manager.delete(user_id, next.id).await.unwrap();
         std::fs::remove_file(failing_path).unwrap();
         manager.delete(user_id, failed.id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_profile_creation_rejects_symlink_components() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = temporary_profile("symlinks");
+
+        let root_target = root.join("root-target");
+        std::fs::create_dir_all(&root_target).unwrap();
+        let root_link = root.join("root-link");
+        symlink(&root_target, &root_link).unwrap();
+        let root_result =
+            create_private_profile_directory(&root_link, &root_link.join("301").join("1"));
+
+        let profile_root = root.join("profile-root");
+        std::fs::create_dir_all(&profile_root).unwrap();
+        let outside_user = root.join("outside-user");
+        std::fs::create_dir_all(&outside_user).unwrap();
+        symlink(&outside_user, profile_root.join("302")).unwrap();
+        let user_result =
+            create_private_profile_directory(&profile_root, &profile_root.join("302").join("2"));
+
+        let session_root = root.join("session-root");
+        let user_directory = session_root.join("303");
+        std::fs::create_dir_all(&user_directory).unwrap();
+        let outside_session = root.join("outside-session");
+        std::fs::create_dir_all(&outside_session).unwrap();
+        std::fs::set_permissions(&outside_session, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside_session, user_directory.join("3")).unwrap();
+        let session_result =
+            create_private_profile_directory(&session_root, &user_directory.join("3"));
+
+        let escaped_root_write = root_target.join("301").join("1").exists();
+        let escaped_user_write = outside_user.join("2").exists();
+        let escaped_session_write =
+            outside_session.metadata().unwrap().permissions().mode() & 0o777 != 0o755;
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            root_result.is_err(),
+            "profile root symlinks must be rejected"
+        );
+        assert!(
+            user_result.is_err(),
+            "user directory symlinks must be rejected"
+        );
+        assert!(
+            session_result.is_err(),
+            "session directory symlinks must be rejected"
+        );
+        assert!(
+            !escaped_root_write,
+            "root symlink must not redirect profile creation"
+        );
+        assert!(
+            !escaped_user_write,
+            "user symlink must not redirect profile creation"
+        );
+        assert!(
+            !escaped_session_write,
+            "session symlink must not redirect profile creation"
+        );
     }
 
     #[tokio::test]

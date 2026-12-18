@@ -69,10 +69,19 @@ measurement excludes renderer subprocesses and is not a total per-session
 memory estimate.
 The CDP close request and child-process wait each have a 10-second bound. If
 either deadline expires, XBA kills and reaps the browser process.
+Browser launch, including the DevTools WebSocket connection, has a 30-second
+total deadline; Chromiumoxide's own launch timeout alone does not cover that
+connection step.
 
 Managed sessions are headless and XBA does not yet provide a browser viewer
 for login, MFA, or CAPTCHA. A follow-up should use an authenticated XBA-owned
 frame-and-input relay while keeping the raw CDP WebSocket private.
+
+Recovery after SIGKILL or host failure is not guaranteed: XBA reconciles stale
+database states but does not persist child PIDs or discover orphaned Chrome
+processes. Use a process supervisor that cleans up service children, and verify
+no orphan is holding a profile before restarting a session after an ungraceful
+shutdown.
 
 ### Login rate limiting behind a reverse proxy
 

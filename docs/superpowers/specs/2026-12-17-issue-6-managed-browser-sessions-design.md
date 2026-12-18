@@ -183,9 +183,19 @@ Represent persisted lifecycle states as `stopped`, `starting`, `running`,
    them.
 
 The process manager owns the lifecycle; API handlers must not spawn or kill
-Chromium directly. Use explicit timeouts and typed internal errors for launch,
-handler, shutdown, and filesystem failures. Never include cookies, tokens,
-credentials, or profile data in error messages.
+Chromium directly. Bound the complete launch, including CDP connection, to
+30 seconds. Bound the CDP close request and child-process wait to 10 seconds
+each, then kill and reap the child if needed. Use typed internal errors for
+launch, handler, shutdown, and filesystem failures. Never include cookies,
+tokens, credentials, or profile data in error messages.
+
+The shutdown guarantee is graceful termination and persisted-state recovery.
+After SIGKILL, power loss, or another ungraceful host failure, XBA does not
+persist Chromium process IDs or discover orphan processes; startup marks stale
+rows failed but an orphan may still hold a profile lock. Operators must use a
+process supervisor that cleans up child processes or verify the host is clean
+before restarting an affected profile. Durable orphan discovery is a separate
+hardening task.
 
 ## Interactive viewing boundary
 
