@@ -4,6 +4,9 @@
 # Local graphify knowledge graph
 graphify-out/
 
+# Default managed browser profiles contain cookies and web storage
+/data/browser-profiles/
+
 # Node
 node_modules/
 dist/
