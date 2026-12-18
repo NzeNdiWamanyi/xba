@@ -1,6 +1,9 @@
 # Rust
 /target
 
+# Local graphify knowledge graph
+graphify-out/
+
 # Node
 node_modules/
 dist/

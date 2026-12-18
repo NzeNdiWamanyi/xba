@@ -55,7 +55,10 @@ impl BrowserRuntime {
     pub async fn launch(profile_dir: &Path) -> Result<Self, BrowserError> {
         let config_builder = BrowserConfig::builder().user_data_dir(profile_dir);
         #[cfg(test)]
-        let config_builder = config_builder.no_sandbox();
+        let config_builder = match std::env::var("USER").as_deref() {
+            Ok("root") => config_builder.no_sandbox(),
+            _ => config_builder,
+        };
 
         let config = config_builder
             .build()

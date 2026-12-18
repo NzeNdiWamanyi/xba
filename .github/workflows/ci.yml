@@ -17,6 +17,8 @@ jobs:
       - run: cargo fmt --check --all
       - run: cargo build --release
       - run: cargo clippy -- -D warnings
+      - name: Verify Chrome for real browser tests
+        run: google-chrome --version
       - run: cargo test
 
   frontend:

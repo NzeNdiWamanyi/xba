@@ -59,11 +59,16 @@ Two current upstream limitations are relevant:
   website's challenge. XBA will not configure proxy credentials or log browser
   credentials as part of this session-lifecycle milestone.
 
-This is a source-level evaluation, not a performance result. The development
-environment has Google Chrome 158.0.8127.107, so the implementation can run
-real lifecycle and profile tests. Launch/stop latency and resource use still
-need to be measured and recorded during implementation. Do not claim broad
-navigation or authentication reliability from lifecycle tests.
+The implementation was exercised with Google Chrome 158.0.8127.107 on Linux
+with Chromium's sandbox enabled. One real-browser runtime test measured a
+6.73-second launch and a 10.47-second close. Chromiumoxide's `Browser.close`
+returned, but the child did not exit within the 10-second wait bound, so XBA
+used `Browser::kill` and reaped it. The observed main browser process RSS was
+181348 KiB; this excludes renderer and other Chrome subprocesses and is not a
+total per-session memory figure. These are single-run environment measurements,
+not a deployment benchmark or a capacity recommendation. Operators must size
+`XBA_MAX_BROWSER_SESSIONS` for their host. Do not claim broad navigation or
+authentication reliability from lifecycle tests.
 
 **Decision:** Use Chromiumoxide 0.9.1 for this milestone, subject to passing
 real-browser lifecycle tests. Its launch API and persistent profile support fit
@@ -184,12 +189,17 @@ credentials, or profile data in error messages.
 
 ## Interactive viewing boundary
 
-Do not make Chromium's CDP port public or add an unauthenticated attach route.
-Evaluate the smallest supportable way for users to view and interact with a
-managed browser for login, MFA, or CAPTCHA, and record its requirements and
-limitations in the implementation report. This issue will not implement
-streaming or remote desktop. That remains an explicit product gap until a
-separate design chooses a safe viewer and its authentication model.
+Chromiumoxide supplies CDP control, not a ready-made interactive browser
+viewer. The sessions in this milestone are headless; users cannot view a page
+or complete login, MFA, or CAPTCHA in the browser through XBA yet.
+
+The smallest supportable follow-up is an XBA-owned, authenticated viewer relay
+that streams browser frames and sends only the required input events for the
+authorized user/session. Keep the CDP endpoint on the server side and never
+proxy its raw WebSocket to a client. This relay is not part of issue #6; it
+needs a separate design for frame transport, access lifetime, and viewer
+authorization. Do not add a custom remote-desktop stack unless that smaller
+relay is proven insufficient.
 
 ## Verification plan
 

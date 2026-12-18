@@ -45,7 +45,7 @@
 - Keeps `close_with_timeout(&mut self, Duration)` private so tests can exercise the forced-kill path with a real child and production uses a fixed bounded timeout.
 - Defines `BrowserError` variants for launch, handler, timeout, and close failures; public HTTP responses never include the underlying browser output.
 - `BrowserRuntime` owns the Chromiumoxide `Browser` handle and the Tokio task driving its `Handler`.
-- In test builds only, configure Chromium with `no_sandbox()` because this execution environment runs as root. Production builds retain Chromium's sandbox and must run the service as a non-root account.
+- In test builds only, configure Chromium with `no_sandbox()` only when the `USER` environment variable is `root`; otherwise use Chromium's sandbox. Production builds always retain Chromium's sandbox and must run the service as a non-root account.
 
 - [ ] **Step 1: Write the failing real-browser lifecycle test**
 
@@ -444,12 +444,15 @@ Verification:
 
 **Files:**
 - Modify: `.github/workflows/ci.yml`
+- Modify: `.gitignore` to keep the local Graphify output out of commits.
 - Modify: `docs/development.md`
 - Modify: `docs/superpowers/specs/2026-12-17-issue-6-managed-browser-sessions-design.md`
+- Modify: `src/browser.rs` only to keep test-only sandbox disabling limited to root-run tests.
 
 **Interfaces:**
 - CI verifies `google-chrome --version` before `cargo test`; if the runner does not provide Chrome, add a pinned setup step rather than skipping real-browser tests.
 - Development docs state that production must have Chrome or Chromium on `PATH`, run the service as a non-root account with the browser sandbox enabled, and persist/protect the database-adjacent `browser-profiles/` directory.
+- Unit tests use Chromium's sandbox unless `USER=root`; production builds always use the default sandbox configuration.
 - The design spec records the actual Chrome version, real test results, launch/stop timing, the measured process memory scope, source links, upstream issues #346 and #347, and the interactive-viewing limitation.
 
 - [ ] **Step 1: Add the CI and documentation changes**
@@ -486,7 +489,7 @@ Run: `graphify update .` from the repository root after verification.
 
 - [ ] **Step 5: Review the complete diff and commit documentation**
 
-Run `git diff --check`, inspect `git diff --stat`, and review every changed file. Confirm no CDP endpoint, profile path, cookie, or credential was added to any API response or log.
+Run `git diff --check`, inspect `git diff --stat`, and review every changed file. Confirm `graphify-out/` is ignored, and no CDP endpoint, profile path, cookie, or credential was added to any API response or log.
 
 ```text
 docs: record managed browser runtime evaluation (#6)
