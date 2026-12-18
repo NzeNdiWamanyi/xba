@@ -12,6 +12,9 @@ here; the run commands are for local use.
   command.
 - **Node.js 22** and npm. `frontend/package.json` declares
   `"engines": { "node": ">=22 <23" }`; CI runs Node 22.
+- **Google Chrome or Chromium** on `PATH` for real managed-session tests and
+  runtime. Production must run XBA as a non-root service account so Chromium's
+  sandbox remains enabled.
 
 ## Backend (Rust, repo root)
 
@@ -36,12 +39,49 @@ XBA_SECRET_KEY=dev-only-secret cargo run   # run the Axum server (defaults
 | `XBA_SECRET_KEY` | — | **Required**; the server fails fast when unset or empty |
 | `XBA_STATIC_DIR` | `./frontend/dist` | Directory of the built frontend served at `/` |
 | `XBA_MAX_BODY_BYTES` | `1048576` | Request body size limit |
-| `XBA_MAX_BROWSER_SESSIONS` | `4` | Concurrent browser session cap (unused until the sessions milestone) |
+| `XBA_MAX_BROWSER_SESSIONS` | `4` | Maximum concurrent managed browser processes; must be greater than zero |
 | `XBA_SUPABASE_URL` | — | **Required**; Supabase project URL used by the Telegram login flow |
 | `XBA_SUPABASE_SERVICE_ROLE_KEY` | — | **Required secret**; server-side device token validation |
 | `XBA_SUPABASE_ANON_KEY` | — | **Required**; public key served to the login UI |
 | `XBA_SESSION_TTL_HOURS` | `168` | Application session lifetime |
 | `XBA_LOGIN_RATE_LIMIT_PER_MIN` | `10` | Per-IP login exchange limit |
+
+### Managed browser sessions
+
+XBA launches one headless Chrome or Chromium process per session. The
+Chromiumoxide 0.9.1 runtime discovers the browser executable on `PATH`; CI
+checks the selected binary with `google-chrome --version` before running the
+real-browser tests. Do not run the production service as root or disable the
+Chromium sandbox.
+
+Profiles are stored under `browser-profiles/<user_id>/<session_id>` beside the
+configured SQLite database. They contain cookies and web storage, are
+restricted to the service account on Unix, and are not encrypted by XBA.
+Protect this directory like other credential-bearing data, include it in
+backups only when appropriate, and remove it when a browser session is
+destroyed. Do not expose the browser's CDP endpoint to clients.
+
+`XBA_MAX_BROWSER_SESSIONS` is a process-wide limit, not a per-user quota. The
+default of four is configurable; choose a lower value for hosts with limited
+memory. In the measured environment, Chrome 158.0.8127.107's main browser
+process used about 181348 KiB RSS in one sandbox-enabled sample. That
+measurement excludes renderer subprocesses and is not a total per-session
+memory estimate.
+The CDP close request and child-process wait each have a 10-second bound. If
+either deadline expires, XBA kills and reaps the browser process.
+Browser launch, including the DevTools WebSocket connection, has a 30-second
+total deadline; Chromiumoxide's own launch timeout alone does not cover that
+connection step.
+
+Managed sessions are headless and XBA does not yet provide a browser viewer
+for login, MFA, or CAPTCHA. A follow-up should use an authenticated XBA-owned
+frame-and-input relay while keeping the raw CDP WebSocket private.
+
+Recovery after SIGKILL or host failure is not guaranteed: XBA reconciles stale
+database states but does not persist child PIDs or discover orphaned Chrome
+processes. Use a process supervisor that cleans up service children, and verify
+no orphan is holding a profile before restarting a session after an ungraceful
+shutdown.
 
 ### Login rate limiting behind a reverse proxy
 
