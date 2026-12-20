@@ -7,7 +7,66 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::ffi::{Error as FfiError, SQLITE_CANTOPEN, SQLITE_CONSTRAINT};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::Error as SqliteError;
+use rusqlite::OptionalExtension;
+use serde::Serialize;
+
+const BROWSER_SESSION_COLUMNS: &str =
+    "id, user_id, display_name, status, profile_storage_reference, created_at, updated_at";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserSessionStatus {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+    Crashed,
+}
+
+impl BrowserSessionStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Failed => "failed",
+            Self::Crashed => "crashed",
+        }
+    }
+}
+
+impl FromSql for BrowserSessionStatus {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let value = value.as_str()?;
+        match value {
+            "stopped" | "ready" => Ok(Self::Stopped),
+            "starting" => Ok(Self::Starting),
+            "running" => Ok(Self::Running),
+            "stopping" => Ok(Self::Stopping),
+            "failed" => Ok(Self::Failed),
+            "crashed" => Ok(Self::Crashed),
+            _ => Err(FromSqlError::Other(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown browser session status: {value}"),
+            )))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserSessionRecord {
+    pub id: i64,
+    pub user_id: i64,
+    pub display_name: String,
+    pub status: BrowserSessionStatus,
+    pub profile_storage_reference: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
 
 /// Ordered schema migrations; `MIGRATIONS[n]` upgrades schema version n to
 /// n+1. The applied count is tracked by `PRAGMA user_version` (stored in the
@@ -181,6 +240,154 @@ impl Db {
         let conn = self.0.lock().expect("persistence mutex poisoned");
         f(&conn)
     }
+
+    pub fn create_browser_session(
+        &self,
+        user_id: i64,
+        display_name: &str,
+    ) -> rusqlite::Result<BrowserSessionRecord> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO browser_sessions (user_id, status, display_name)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    user_id,
+                    BrowserSessionStatus::Stopped.as_str(),
+                    display_name
+                ],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.query_row(
+                &format!("SELECT {BROWSER_SESSION_COLUMNS} FROM browser_sessions WHERE id = ?1"),
+                [id],
+                browser_session_from_row,
+            )
+        })
+    }
+
+    pub fn list_browser_sessions(
+        &self,
+        user_id: i64,
+    ) -> rusqlite::Result<Vec<BrowserSessionRecord>> {
+        self.with_connection(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {BROWSER_SESSION_COLUMNS}
+                 FROM browser_sessions WHERE user_id = ?1 ORDER BY id"
+            ))?;
+            let sessions = statement
+                .query_map([user_id], browser_session_from_row)?
+                .collect();
+            sessions
+        })
+    }
+
+    pub fn get_browser_session(
+        &self,
+        id: i64,
+        user_id: i64,
+    ) -> rusqlite::Result<Option<BrowserSessionRecord>> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {BROWSER_SESSION_COLUMNS}
+                     FROM browser_sessions WHERE id = ?1 AND user_id = ?2"
+                ),
+                rusqlite::params![id, user_id],
+                browser_session_from_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn transition_browser_session(
+        &self,
+        id: i64,
+        user_id: i64,
+        expected: &[BrowserSessionStatus],
+        next: BrowserSessionStatus,
+        profile_reference: Option<&str>,
+    ) -> rusqlite::Result<Option<BrowserSessionRecord>> {
+        let mut conn = self.0.lock().expect("persistence mutex poisoned");
+        let transaction = conn.transaction()?;
+        let current = transaction
+            .query_row(
+                &format!(
+                    "SELECT {BROWSER_SESSION_COLUMNS}
+                     FROM browser_sessions WHERE id = ?1 AND user_id = ?2"
+                ),
+                rusqlite::params![id, user_id],
+                browser_session_from_row,
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if !expected.contains(&current.status) {
+            return Ok(None);
+        }
+
+        let changed = transaction.execute(
+            "UPDATE browser_sessions
+             SET status = ?1,
+                 profile_storage_reference = COALESCE(?2, profile_storage_reference),
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?3 AND user_id = ?4 AND status = ?5",
+            rusqlite::params![
+                next.as_str(),
+                profile_reference,
+                id,
+                user_id,
+                current.status.as_str()
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+
+        let updated = transaction.query_row(
+            &format!("SELECT {BROWSER_SESSION_COLUMNS} FROM browser_sessions WHERE id = ?1"),
+            [id],
+            browser_session_from_row,
+        )?;
+        transaction.commit()?;
+        Ok(Some(updated))
+    }
+
+    pub fn delete_browser_session(&self, id: i64, user_id: i64) -> rusqlite::Result<bool> {
+        self.with_connection(|conn| {
+            Ok(conn.execute(
+                "DELETE FROM browser_sessions WHERE id = ?1 AND user_id = ?2",
+                rusqlite::params![id, user_id],
+            )? == 1)
+        })
+    }
+
+    pub fn recover_browser_sessions(&self) -> rusqlite::Result<usize> {
+        self.with_connection(|conn| {
+            conn.execute(
+                "UPDATE browser_sessions
+                 SET status = CASE
+                     WHEN status = 'ready' THEN 'stopped'
+                     ELSE 'failed'
+                 END,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE status IN ('starting', 'running', 'stopping', 'ready')",
+                [],
+            )
+        })
+    }
+}
+
+fn browser_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrowserSessionRecord> {
+    Ok(BrowserSessionRecord {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        display_name: row.get(2)?,
+        status: row.get(3)?,
+        profile_storage_reference: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
 }
 
 fn enable_foreign_keys(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -220,8 +427,18 @@ fn ensure_foreign_keys_hold(conn: &rusqlite::Connection) -> rusqlite::Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::{Db, MIGRATIONS};
+    use super::{BrowserSessionStatus, Db, MIGRATIONS};
     use std::path::PathBuf;
+
+    fn migrated_db() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        db
+    }
+
+    fn insert_user(db: &Db, telegram_id: i64, username: &str) -> i64 {
+        crate::auth::upsert_telegram_user(db, telegram_id, username).unwrap()
+    }
 
     /// Temp directory for test databases, following the repo idiom in
     /// `src/server.rs` tests (process id + subsecond nanos).
@@ -563,5 +780,120 @@ mod tests {
     fn in_memory_db_migrates() {
         let db = Db::open_in_memory().unwrap();
         assert_eq!(db.migrate().unwrap(), 2);
+    }
+
+    #[test]
+    fn create_browser_session_is_stopped_and_owned_by_creator() {
+        let db = migrated_db();
+        let user_id = insert_user(&db, 101, "alice");
+        let session = db.create_browser_session(user_id, "Research").unwrap();
+
+        assert_eq!(session.user_id, user_id);
+        assert_eq!(session.display_name, "Research");
+        assert_eq!(session.status, BrowserSessionStatus::Stopped);
+        assert_eq!(
+            db.get_browser_session(session.id, user_id).unwrap(),
+            Some(session)
+        );
+    }
+
+    #[test]
+    fn list_browser_sessions_returns_only_the_callers_rows() {
+        let db = migrated_db();
+        let alice = insert_user(&db, 102, "alice");
+        let bob = insert_user(&db, 103, "bob");
+        let alice_session = db.create_browser_session(alice, "Alice").unwrap();
+        let bob_session = db.create_browser_session(bob, "Bob").unwrap();
+
+        assert_eq!(
+            db.list_browser_sessions(alice).unwrap(),
+            vec![alice_session]
+        );
+        assert_eq!(db.list_browser_sessions(bob).unwrap(), vec![bob_session]);
+    }
+
+    #[test]
+    fn browser_session_transition_requires_owner_and_expected_state() {
+        let db = migrated_db();
+        let alice = insert_user(&db, 104, "alice");
+        let bob = insert_user(&db, 105, "bob");
+        let session = db.create_browser_session(alice, "Research").unwrap();
+
+        assert!(db
+            .transition_browser_session(
+                session.id,
+                bob,
+                &[BrowserSessionStatus::Stopped],
+                BrowserSessionStatus::Running,
+                Some("browser-profiles/2/1"),
+            )
+            .unwrap()
+            .is_none());
+        assert!(db
+            .transition_browser_session(
+                session.id,
+                alice,
+                &[BrowserSessionStatus::Running],
+                BrowserSessionStatus::Stopping,
+                None,
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_browser_session(session.id, alice).unwrap(),
+            Some(session)
+        );
+    }
+
+    #[test]
+    fn delete_browser_session_is_owner_scoped() {
+        let db = migrated_db();
+        let alice = insert_user(&db, 106, "alice");
+        let bob = insert_user(&db, 107, "bob");
+        let session = db.create_browser_session(alice, "Research").unwrap();
+
+        assert!(!db.delete_browser_session(session.id, bob).unwrap());
+        assert!(db.get_browser_session(session.id, alice).unwrap().is_some());
+        assert!(db.delete_browser_session(session.id, alice).unwrap());
+        assert!(db.get_browser_session(session.id, alice).unwrap().is_none());
+    }
+
+    #[test]
+    fn recovery_marks_stale_browser_states_and_normalizes_legacy_ready() {
+        let db = migrated_db();
+        let alice = insert_user(&db, 108, "alice");
+        let bob = insert_user(&db, 109, "bob");
+        db.with_connection(|connection| {
+            connection.execute(
+                "INSERT INTO browser_sessions (user_id, status, display_name)
+                 VALUES (?1, 'running', 'Running'),
+                        (?1, 'starting', 'Starting'),
+                        (?1, 'stopping', 'Stopping'),
+                        (?1, 'ready', 'Legacy'),
+                        (?2, 'stopped', 'Stopped')",
+                rusqlite::params![alice, bob],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(db.recover_browser_sessions().unwrap(), 4);
+        assert_eq!(
+            db.list_browser_sessions(alice)
+                .unwrap()
+                .iter()
+                .map(|session| session.status)
+                .collect::<Vec<_>>(),
+            vec![
+                BrowserSessionStatus::Failed,
+                BrowserSessionStatus::Failed,
+                BrowserSessionStatus::Failed,
+                BrowserSessionStatus::Stopped,
+            ]
+        );
+        assert_eq!(
+            db.list_browser_sessions(bob).unwrap()[0].status,
+            BrowserSessionStatus::Stopped
+        );
     }
 }

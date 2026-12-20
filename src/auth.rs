@@ -237,6 +237,8 @@ pub struct AppState {
     pub supabase: crate::supabase::SupabaseClient,
     /// Shared login rate limiter for `POST /auth/session`.
     pub limiter: std::sync::Arc<LoginLimiter>,
+    /// Shared manager for authenticated server-owned browser sessions.
+    pub browser_sessions: std::sync::Arc<crate::browser::BrowserSessionManager>,
 }
 
 /// A JSON error body: `{"detail": "..."}`.
