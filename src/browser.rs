@@ -54,6 +54,20 @@ pub struct BrowserRuntime {
 
 impl BrowserRuntime {
     pub async fn launch(profile_dir: &Path) -> Result<Self, BrowserError> {
+        let config = Self::build_config(profile_dir)?;
+        let (_cancellation_sender, cancellation) = oneshot::channel();
+        Self::launch_with_config_cancellable(config, BROWSER_LAUNCH_TIMEOUT, cancellation).await
+    }
+
+    async fn launch_cancellable(
+        profile_dir: PathBuf,
+        cancellation: oneshot::Receiver<()>,
+    ) -> Result<Self, BrowserError> {
+        let config = Self::build_config(&profile_dir)?;
+        Self::launch_with_config_cancellable(config, BROWSER_LAUNCH_TIMEOUT, cancellation).await
+    }
+
+    fn build_config(profile_dir: &Path) -> Result<BrowserConfig, BrowserError> {
         let config_builder = BrowserConfig::builder().user_data_dir(profile_dir);
         #[cfg(test)]
         let config_builder = match std::env::var("USER").as_deref() {
@@ -64,23 +78,42 @@ impl BrowserRuntime {
         let config = config_builder
             .build()
             .map_err(|error| BrowserError::Launch(error.to_string()))?;
-        Self::launch_with_config(config, BROWSER_LAUNCH_TIMEOUT).await
+        Ok(config)
     }
 
+    #[cfg(test)]
     async fn launch_with_config(
         config: BrowserConfig,
         duration: Duration,
     ) -> Result<Self, BrowserError> {
+        let (_cancellation_sender, cancellation) = oneshot::channel();
+        Self::launch_with_config_cancellable(config, duration, cancellation).await
+    }
+
+    async fn launch_with_config_cancellable(
+        config: BrowserConfig,
+        duration: Duration,
+        mut cancellation: oneshot::Receiver<()>,
+    ) -> Result<Self, BrowserError> {
         let mut launch = tokio::spawn(async move { Browser::launch(config).await });
-        let launched = match timeout(duration, &mut launch).await {
-            Ok(result) => result.map_err(|error| {
-                BrowserError::Launch(format!("Chromium launch task failed: {error}"))
-            })?,
-            Err(_) => {
+        let launched = tokio::select! {
+            result = timeout(duration, &mut launch) => match result {
+                Ok(result) => result.map_err(|error| {
+                    BrowserError::Launch(format!("Chromium launch task failed: {error}"))
+                })?,
+                Err(_) => {
+                    launch.abort();
+                    let _ = launch.await;
+                    return Err(BrowserError::Launch(
+                        "Chromium launch exceeded its deadline".to_owned(),
+                    ));
+                }
+            },
+            _ = &mut cancellation => {
                 launch.abort();
                 let _ = launch.await;
                 return Err(BrowserError::Launch(
-                    "Chromium launch exceeded its deadline".to_owned(),
+                    "Chromium launch was canceled".to_owned(),
                 ));
             }
         };
@@ -218,7 +251,7 @@ pub struct BrowserSessionManager {
     db: Arc<Db>,
     profile_root: PathBuf,
     capacity: Arc<Semaphore>,
-    sessions: Mutex<HashMap<i64, ManagedSession>>,
+    sessions: Arc<Mutex<HashMap<i64, ManagedSession>>>,
 }
 
 impl BrowserSessionManager {
@@ -237,7 +270,7 @@ impl BrowserSessionManager {
             db,
             profile_root,
             capacity: Arc::new(Semaphore::new(permits)),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -358,138 +391,56 @@ impl BrowserSessionManager {
             return Err(BrowserSessionError::Filesystem(error));
         }
 
-        let runtime = match BrowserRuntime::launch(&profile_path).await {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                let _ = self.db.transition_browser_session(
-                    id,
-                    user_id,
-                    &[BrowserSessionStatus::Starting],
-                    BrowserSessionStatus::Failed,
-                    None,
-                );
-                drop(permit);
-                return Err(BrowserSessionError::Browser(error));
-            }
-        };
-
-        let runtime = Arc::new(Mutex::new(runtime));
-        let monitor_runtime = runtime.clone();
-        let permit = Arc::new(Mutex::new(Some(permit)));
-        let monitor_permit = permit.clone();
-        let termination = runtime.lock().await.termination.clone();
+        let (launch_cancel_sender, launch_cancel_receiver) = oneshot::channel();
+        let (runtime_sender, runtime_receiver) = oneshot::channel();
+        let (start_committed_sender, start_committed_receiver) = oneshot::channel();
         let database = self.db.clone();
-        let (monitor_ready, monitor_start) = oneshot::channel();
-        let monitor = tokio::spawn(async move {
-            if monitor_start.await.is_err() {
-                return;
-            }
-            let mut termination = termination;
-            loop {
-                if termination.borrow().is_some() {
-                    break;
-                }
-                if termination.changed().await.is_err() {
-                    break;
-                }
-            }
-            match database.get_browser_session(id, user_id) {
-                Ok(Some(session)) if session.status == BrowserSessionStatus::Running => {
-                    let stopping = database.transition_browser_session(
+        let sessions = self.sessions.clone();
+        tokio::spawn(async move {
+            let runtime = match BrowserRuntime::launch_cancellable(
+                profile_path,
+                launch_cancel_receiver,
+            )
+            .await
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    if let Err(state_error) = database.transition_browser_session(
                         id,
                         user_id,
-                        &[BrowserSessionStatus::Running],
-                        BrowserSessionStatus::Stopping,
+                        &[BrowserSessionStatus::Starting],
+                        BrowserSessionStatus::Failed,
                         None,
-                    );
-                    match stopping {
-                        Ok(Some(_)) => {
-                            let expected = [BrowserSessionStatus::Stopping];
-                            let kill_result = monitor_runtime.lock().await.kill_browser().await;
-                            if let Err(error) = &kill_result {
-                                tracing::error!(session_id = id, error = %error, "unexpected browser exit cleanup failed");
-                            }
-                            if let Err(error) = finish_unexpected_exit(
-                                &database,
-                                id,
-                                user_id,
-                                &expected,
-                                &monitor_permit,
-                                kill_result,
-                            )
-                            .await
-                            {
-                                tracing::error!(session_id = id, error = %error, "browser crash state update failed");
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::error!(session_id = id, error = %error, "browser crash state update failed");
-                            let expected = [
-                                BrowserSessionStatus::Running,
-                                BrowserSessionStatus::Stopping,
-                            ];
-                            let kill_result = monitor_runtime.lock().await.kill_browser().await;
-                            if let Err(error) = &kill_result {
-                                tracing::error!(session_id = id, error = %error, "unexpected browser exit cleanup failed");
-                            }
-                            if let Err(error) = finish_unexpected_exit(
-                                &database,
-                                id,
-                                user_id,
-                                &expected,
-                                &monitor_permit,
-                                kill_result,
-                            )
-                            .await
-                            {
-                                tracing::error!(session_id = id, error = %error, "browser crash state update failed");
-                            }
-                        }
+                    ) {
+                        tracing::error!(
+                            session_id = id,
+                            error = %state_error,
+                            "cancelled browser start state update failed"
+                        );
                     }
+                    drop(permit);
+                    let _ = runtime_sender.send(Err(BrowserSessionError::Browser(error)));
+                    return;
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::error!(session_id = id, error = %error, "browser crash status lookup failed");
-                }
+            };
+            let runtime = Arc::new(Mutex::new(runtime));
+            let permit = Arc::new(Mutex::new(Some(permit)));
+            if runtime_sender
+                .send(Ok((runtime.clone(), permit.clone())))
+                .is_err()
+            {
+                cleanup_cancelled_start(database, sessions, id, user_id, runtime, permit).await;
+                return;
+            }
+            if start_committed_receiver.await.is_err() {
+                cleanup_cancelled_start(database, sessions, id, user_id, runtime, permit).await;
             }
         });
 
-        {
-            let mut sessions = self.sessions.lock().await;
-            if sessions.contains_key(&id) {
-                drop(sessions);
-                drop(monitor_ready);
-                let _ = runtime.lock().await.close().await;
-                let _ = monitor.await;
-                permit.lock().await.take();
-                return Err(BrowserSessionError::Conflict);
-            }
-            sessions.insert(
-                id,
-                ManagedSession {
-                    user_id,
-                    runtime: runtime.clone(),
-                    monitor,
-                    permit: permit.clone(),
-                },
-            );
-        }
-
-        let running = match self.db.transition_browser_session(
-            id,
-            user_id,
-            &[BrowserSessionStatus::Starting],
-            BrowserSessionStatus::Running,
-            None,
-        ) {
-            Ok(Some(running)) => running,
-            Ok(None) => {
-                drop(monitor_ready);
-                let _ = self.close_managed_session(id).await;
-                return Err(BrowserSessionError::Conflict);
-            }
-            Err(error) => {
+        let (runtime, permit) = match runtime_receiver.await {
+            Ok(Ok(started)) => started,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
                 let _ = self.db.transition_browser_session(
                     id,
                     user_id,
@@ -497,13 +448,149 @@ impl BrowserSessionManager {
                     BrowserSessionStatus::Failed,
                     None,
                 );
-                drop(monitor_ready);
-                let _ = self.close_managed_session(id).await;
-                return Err(BrowserSessionError::Database(error));
+                return Err(BrowserSessionError::Browser(BrowserError::Launch(
+                    "browser startup task ended unexpectedly".to_owned(),
+                )));
             }
         };
-        let _ = monitor_ready.send(());
-        Ok(running)
+        drop(launch_cancel_sender);
+
+        let start_result = async {
+            let monitor_runtime = runtime.clone();
+            let monitor_permit = permit.clone();
+            let termination = runtime.lock().await.termination.clone();
+            let database = self.db.clone();
+            let (monitor_ready, monitor_start) = oneshot::channel();
+            let monitor = tokio::spawn(async move {
+                if monitor_start.await.is_err() {
+                    return;
+                }
+                let mut termination = termination;
+                loop {
+                    if termination.borrow().is_some() {
+                        break;
+                    }
+                    if termination.changed().await.is_err() {
+                        break;
+                    }
+                }
+                match database.get_browser_session(id, user_id) {
+                    Ok(Some(session)) if session.status == BrowserSessionStatus::Running => {
+                        let stopping = database.transition_browser_session(
+                            id,
+                            user_id,
+                            &[BrowserSessionStatus::Running],
+                            BrowserSessionStatus::Stopping,
+                            None,
+                        );
+                        match stopping {
+                            Ok(Some(_)) => {
+                                let expected = [BrowserSessionStatus::Stopping];
+                                let kill_result =
+                                    monitor_runtime.lock().await.kill_browser().await;
+                                if let Err(error) = &kill_result {
+                                    tracing::error!(session_id = id, error = %error, "unexpected browser exit cleanup failed");
+                                }
+                                if let Err(error) = finish_unexpected_exit(
+                                    &database,
+                                    id,
+                                    user_id,
+                                    &expected,
+                                    &monitor_permit,
+                                    kill_result,
+                                )
+                                .await
+                                {
+                                    tracing::error!(session_id = id, error = %error, "browser crash state update failed");
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::error!(session_id = id, error = %error, "browser crash state update failed");
+                                let expected = [
+                                    BrowserSessionStatus::Running,
+                                    BrowserSessionStatus::Stopping,
+                                ];
+                                let kill_result =
+                                    monitor_runtime.lock().await.kill_browser().await;
+                                if let Err(error) = &kill_result {
+                                    tracing::error!(session_id = id, error = %error, "unexpected browser exit cleanup failed");
+                                }
+                                if let Err(error) = finish_unexpected_exit(
+                                    &database,
+                                    id,
+                                    user_id,
+                                    &expected,
+                                    &monitor_permit,
+                                    kill_result,
+                                )
+                                .await
+                                {
+                                    tracing::error!(session_id = id, error = %error, "browser crash state update failed");
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::error!(session_id = id, error = %error, "browser crash status lookup failed");
+                    }
+                }
+            });
+
+            {
+                let mut sessions = self.sessions.lock().await;
+                if sessions.contains_key(&id) {
+                    drop(sessions);
+                    drop(monitor_ready);
+                    let _ = runtime.lock().await.close().await;
+                    let _ = monitor.await;
+                    permit.lock().await.take();
+                    return Err(BrowserSessionError::Conflict);
+                }
+                sessions.insert(
+                    id,
+                    ManagedSession {
+                        user_id,
+                        runtime: runtime.clone(),
+                        monitor,
+                        permit: permit.clone(),
+                    },
+                );
+            }
+
+            let running = match self.db.transition_browser_session(
+                id,
+                user_id,
+                &[BrowserSessionStatus::Starting],
+                BrowserSessionStatus::Running,
+                None,
+            ) {
+                Ok(Some(running)) => running,
+                Ok(None) => {
+                    drop(monitor_ready);
+                    let _ = self.close_managed_session(id).await;
+                    return Err(BrowserSessionError::Conflict);
+                }
+                Err(error) => {
+                    let _ = self.db.transition_browser_session(
+                        id,
+                        user_id,
+                        &[BrowserSessionStatus::Starting],
+                        BrowserSessionStatus::Failed,
+                        None,
+                    );
+                    drop(monitor_ready);
+                    let _ = self.close_managed_session(id).await;
+                    return Err(BrowserSessionError::Database(error));
+                }
+            };
+            let _ = monitor_ready.send(());
+            Ok(running)
+        }
+        .await;
+        let _ = start_committed_sender.send(());
+        start_result
     }
 
     pub async fn stop(
@@ -708,6 +795,61 @@ impl BrowserSessionManager {
         };
         runtime.lock().await.handler.abort();
         Ok(())
+    }
+}
+
+async fn cleanup_cancelled_start(
+    database: Arc<Db>,
+    sessions: Arc<Mutex<HashMap<i64, ManagedSession>>>,
+    id: i64,
+    user_id: i64,
+    runtime: Arc<Mutex<BrowserRuntime>>,
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+) {
+    let managed = sessions.lock().await.remove(&id);
+    let close_result = runtime.lock().await.close().await;
+    if let Err(error) = &close_result {
+        tracing::error!(session_id = id, error = %error, "cancelled browser start cleanup failed");
+    }
+
+    if close_result.is_ok() {
+        permit.lock().await.take();
+        if let Some(managed) = managed {
+            if let Err(error) = managed.monitor.await {
+                tracing::error!(
+                    session_id = id,
+                    error = %error,
+                    "cancelled browser start monitor shutdown failed"
+                );
+            }
+        }
+    } else {
+        let monitor = managed
+            .map(|managed| managed.monitor)
+            .unwrap_or_else(|| tokio::spawn(async {}));
+        sessions.lock().await.insert(
+            id,
+            ManagedSession {
+                user_id,
+                runtime,
+                monitor,
+                permit,
+            },
+        );
+    }
+
+    if let Err(error) = database.transition_browser_session(
+        id,
+        user_id,
+        &[BrowserSessionStatus::Starting],
+        BrowserSessionStatus::Failed,
+        None,
+    ) {
+        tracing::error!(
+            session_id = id,
+            error = %error,
+            "cancelled browser start state update failed"
+        );
     }
 }
 
@@ -1172,6 +1314,86 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn launch_cancellation_kills_and_reaps_chromium_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = BROWSER_TEST_LOCK.lock().await;
+        let root = temporary_profile("cancelled-connect");
+        std::fs::create_dir_all(&root).unwrap();
+        let executable = root.join("fake-chrome");
+        let pid_file = root.join("child.pid");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_by_server = accepted.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            accepted_by_server.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(stream);
+        });
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > \"{}\"\nprintf '%s\\n' 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\nexec sleep 60\n",
+            pid_file.display()
+        );
+        std::fs::write(&executable, script).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = BrowserConfig::with_executable(&executable);
+        config.user_data_dir = Some(root.join("profile"));
+        let (cancel_sender, cancel_receiver) = oneshot::channel();
+        let launch = tokio::spawn(async move {
+            BrowserRuntime::launch_with_config_cancellable(
+                config,
+                Duration::from_secs(10),
+                cancel_receiver,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !accepted.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel_sender.send(()).unwrap();
+        let launch_result = launch.await.unwrap();
+        let pid = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok());
+        let process_reaped = if let Some(pid) = pid {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while Path::new(&format!("/proc/{pid}")).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        } else {
+            false
+        };
+
+        server.abort();
+        let _ = server.await;
+        if !process_reaped {
+            if let Some(pid) = pid {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(matches!(launch_result, Err(BrowserError::Launch(_))));
+        assert!(
+            process_reaped,
+            "cancelled launch left its browser child alive"
+        );
+    }
+
     fn browser_test_db() -> Arc<Db> {
         let db = Arc::new(Db::open_in_memory().unwrap());
         db.migrate().unwrap();
@@ -1245,6 +1467,50 @@ mod tests {
         .unwrap()
         .unwrap();
         manager.delete(user_id, session.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_start_cleans_starting_state_and_releases_capacity() {
+        let _guard = BROWSER_TEST_LOCK.lock().await;
+        let (manager, db) = manager_with_capacity(1).await;
+        let manager = Arc::new(manager);
+        let user_id = insert_browser_user(&db, 213, "alice");
+        let session = manager.create(user_id, "Cancelled start").await.unwrap();
+        let start_manager = manager.clone();
+        let start = tokio::spawn(async move { start_manager.start(user_id, session.id).await });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if manager.get(user_id, session.id).await.unwrap().status
+                    == BrowserSessionStatus::Starting
+                {
+                    start.abort();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(start.await.unwrap_err().is_cancelled());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if manager.get(user_id, session.id).await.unwrap().status
+                    != BrowserSessionStatus::Starting
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            manager.get(user_id, session.id).await.unwrap().status,
+            BrowserSessionStatus::Failed
+        );
+        assert!(manager.capacity.clone().try_acquire_owned().is_ok());
     }
 
     #[tokio::test]
